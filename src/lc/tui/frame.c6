@@ -1,0 +1,649 @@
+/* lc/tui/frame —— 行/段模型、SGR 编码、帧 diff、纯文本快照。
+ *
+ * 参考 uya-agent 的 `term/tui/frame.uya`。屏幕不是 `printf` 拼出来的，
+ * 而是一帧「行 → 段（样式, 字节）」的模型：
+ *
+ *   text[]   所有可见字节的连续缓冲（行与行不靠 '\n' 分，靠行号）
+ *   segs[]   段表：{ 偏移, 长度, 样式 }，一行由 [seg0, seg0+nseg) 描述
+ *   prev[]   上一帧每行编码后的字节 + 长度（差分只按「我发过什么」记账）
+ *
+ * `lcfr_flush` 逐行编码并与 prev 比较：脏行超过 60% 或行数变了才全量
+ * （`ESC[H ESC[2J` + 逐行定位），否则只对脏行发 `ESC[<r>;1H ESC[2K`。
+ * 每行编码前按显示列裁剪（截断补 `…`），屏幕外的行一个字节都不写。
+ *
+ * 不变量：
+ *   - 每行显示列 ≤ cols；帧行数 ≤ term_rows；
+ *   - 快照与画帧同源（都从段表来），快照里不出现 ESC；
+ *   - 短写 / 写入失败 → 下一帧强制全量；
+ *   - flush 返回本次写出的字节数（0 = 屏幕没变），调用方自测直接断言。
+ */
+module lc.tui.frame;
+
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+
+import std.core.types;
+import std.text.str;
+import lc.tui.text;
+
+#define LCFR_MAX_ROWS 256
+#define LCFR_MAX_COLS 512
+#define LCFR_TEXT_MAX 65536
+#define LCFR_MAX_SEGS 8192
+#define LCFR_ROW_BUF (LCFR_MAX_COLS * 5 + 256)
+
+enum LcStyle {
+    LCS_DEF = 0,
+    LCS_DIM = 1,
+    LCS_BOLD = 2,
+    LCS_ACCENT = 3,
+    LCS_OK = 4,
+    LCS_WARN = 5,
+    LCS_ERR = 6,
+    LCS_TITLE = 7,
+    LCS_USER = 8,
+    LCS_TOOL = 9,
+    LCS_CURSOR = 10,
+    LCS_RULE = 11,
+};
+
+struct LcSeg {
+    int off;
+    int len;
+    u8 style;
+};
+
+struct LcFRow {
+    int seg0;
+    int nseg;
+    int cols;
+    int trunc;
+};
+
+struct LcFrame {
+    char text[LCFR_TEXT_MAX];
+    int text_len;
+    LcSeg segs[LCFR_MAX_SEGS];
+    int nsegs;
+    LcFRow rows[LCFR_MAX_ROWS];
+    int nrows;
+    int cols;
+    int term_rows;
+    int color;
+    int out_fd;
+    int force;
+    int last_bytes;
+    int last_dirty;
+    char prev[LCFR_MAX_ROWS][LCFR_MAX_COLS + 2];
+    int prev_n[LCFR_MAX_ROWS];
+    int prev_rows;
+};
+
+/* 样式 → SGR 参数；既不认识就不发序列。 */
+static const char *lcfr_sgr(u8 style, int color)
+{
+    if (!color) {
+        if (style == LCS_BOLD || style == LCS_TITLE
+            || style == LCS_USER)
+            return "1m";
+        if (style == LCS_DIM || style == LCS_RULE)
+            return "2m";
+        if (style == LCS_CURSOR)
+            return "7m";
+        return 0;
+    }
+    switch (style) {
+    case LCS_DIM:
+        return "2m";
+    case LCS_BOLD:
+        return "1m";
+    case LCS_ACCENT:
+        return "36m";
+    case LCS_OK:
+        return "32m";
+    case LCS_WARN:
+        return "33m";
+    case LCS_ERR:
+        return "31m";
+    case LCS_TITLE:
+        return "1;37m";
+    case LCS_USER:
+        return "1;36m";
+    case LCS_TOOL:
+        return "0m";
+    case LCS_CURSOR:
+        return "7m";
+    case LCS_RULE:
+        return "2m";
+    default:
+        return 0;
+    }
+}
+
+void lcfr_init(LcFrame *f, int out_fd, int rows, int cols, int color)
+{
+    if (!f)
+        return;
+    memset(f, 0, sizeof *f);
+    f->out_fd = out_fd;
+    f->term_rows = rows > 0 ? rows : 24;
+    f->cols = cols > 0 ? cols : 80;
+    if (f->term_rows > LCFR_MAX_ROWS)
+        f->term_rows = LCFR_MAX_ROWS;
+    if (f->cols > LCFR_MAX_COLS)
+        f->cols = LCFR_MAX_COLS;
+    f->color = color;
+    f->force = 1;
+}
+
+void lcfr_set_size(LcFrame *f, int rows, int cols)
+{
+    if (!f)
+        return;
+    if (rows > 0 && rows != f->term_rows) {
+        f->term_rows = rows > LCFR_MAX_ROWS ? LCFR_MAX_ROWS : rows;
+        f->force = 1;
+    }
+    if (cols > 0 && cols != f->cols) {
+        f->cols = cols > LCFR_MAX_COLS ? LCFR_MAX_COLS : cols;
+        f->force = 1;
+    }
+}
+
+void lcfr_begin(LcFrame *f)
+{
+    if (!f)
+        return;
+    f->text_len = 0;
+    f->nsegs = 0;
+    f->nrows = 0;
+    f->last_bytes = 0;
+    f->last_dirty = 0;
+}
+
+/* 往当前行追加一段；按显示列裁剪，放不下的部分丢并记 trunc。 */
+int lcfr_span(LcFrame *f, int style, Str text)
+{
+    int r = 0;
+    int i = 0;
+    int seg = 0;
+    int start = 0;
+    int n = 0;
+
+    if (!f || text.s.len <= 0 || f->nrows <= 0)
+        return 0;
+    r = f->nrows - 1;
+    if (f->rows[r].trunc)
+        return 0;
+    /* 与上一段同样式且紧挨着 -> 合并，省段表 */
+    if (f->rows[r].nseg > 0) {
+        seg = f->rows[r].seg0 + f->rows[r].nseg - 1;
+        if (f->segs[seg].style == (u8)style
+            && f->segs[seg].off + f->segs[seg].len == f->text_len)
+            start = seg;
+        else
+            start = -1;
+    } else {
+        start = -1;
+    }
+    if (start < 0) {
+        if (f->nsegs >= LCFR_MAX_SEGS) {
+            f->rows[r].trunc = 1;
+            return 0;
+        }
+        start = f->nsegs++;
+        f->rows[r].nseg++;
+        f->segs[start].off = f->text_len;
+        f->segs[start].len = 0;
+        f->segs[start].style = (u8)style;
+    }
+    while (i < text.s.len) {
+        LcRune rn = lctx_rune(text.s.data + i, text.s.len - i);
+        int w = lctx_width(rn.cp);
+
+        if (rn.len <= 0)
+            break;
+        if (rn.cp == '\n') {
+            f->rows[r].trunc = 1;
+            i += rn.len;
+            break;
+        }
+        if (f->rows[r].cols + w > f->cols) {
+            f->rows[r].trunc = 1;
+            break;
+        }
+        if (f->text_len + rn.len > LCFR_TEXT_MAX) {
+            f->rows[r].trunc = 1;
+            break;
+        }
+        memcpy(f->text + f->text_len, text.s.data + i, (size_t)rn.len);
+        f->text_len += rn.len;
+        f->segs[start].len += rn.len;
+        f->rows[r].cols += w;
+        i += rn.len;
+        n++;
+    }
+    if (i < text.s.len)
+        f->rows[r].trunc = 1;
+    (void)n;
+    return 1;
+}
+
+
+/* 新开一行；行数已满返回 -1。 */
+int lcfr_row(LcFrame *f, int style, Str text)
+{
+    int r = 0;
+
+    if (!f || f->nrows >= f->term_rows || f->nrows >= LCFR_MAX_ROWS)
+        return -1;
+    r = f->nrows++;
+    f->rows[r].seg0 = f->nsegs;
+    f->rows[r].nseg = 0;
+    f->rows[r].cols = 0;
+    f->rows[r].trunc = 0;
+    if (text.s.len > 0)
+        (void)lcfr_span(f, style, text);
+    return r;
+}
+
+
+int lcfr_blank(LcFrame *f)
+{
+    return lcfr_row(f, LCS_DEF, (Str){ (char[:]){ "", 0 } });
+}
+
+/* 把一行编码成：SGR + 可见字节（按显示列裁剪，截断补 `…`）。
+ * 返回字节数；绝不写超 cols 显示列。 */
+static int lcfr_encode(LcFrame *f, int r, char *out, int cap)
+{
+    LcFRow *row = 0;
+    int n = 0;
+    int k = 0;
+    int cols = 0;
+    int limit = 0;
+
+    if (!f || r < 0 || r >= f->nrows || !out || cap <= 2)
+        return 0;
+    out[0] = 0;
+    row = &f->rows[r];
+    limit = row->trunc ? f->cols - 1 : f->cols;
+    for (k = 0; k < row->nseg; k++) {
+        LcSeg *sg = &f->segs[row->seg0 + k];
+        const char *sgr = lcfr_sgr(sg->style, f->color);
+        int i = 0;
+        int used = 0;
+
+        if (sgr != 0) {
+            int m = snprintf(out + n, (size_t)(cap - n), "\x1b[%s", sgr);
+
+            if (m <= 0 || n + m >= cap)
+                break;
+            n += m;
+        }
+        while (i < sg->len) {
+            LcRune rn = lctx_rune(f->text + sg->off + i, sg->len - i);
+            int w = lctx_width(rn.cp);
+
+            if (rn.len <= 0)
+                break;
+            if (rn.cp == '\n' || cols + w > limit) {
+                used = 0;
+                break;
+            }
+            if (n + rn.len >= cap) {
+                used = 0;
+                break;
+            }
+            memcpy(out + n, f->text + sg->off + i, (size_t)rn.len);
+            n += rn.len;
+            cols += w;
+            i += rn.len;
+            used = 1;
+        }
+        (void)used;
+        if (i < sg->len)
+            break;
+    }
+    if (row->trunc && n + 4 < cap) {
+        memcpy(out + n, "\xE2\x80\xA6", 3);
+        n += 3;
+        cols += 1;
+    }
+    if (n + 5 < cap) {
+        memcpy(out + n, "\x1b[0m", 4);
+        n += 4;
+    }
+    out[n] = 0;
+    (void)cols;
+    return n;
+}
+
+static int lcfr_write_all(LcFrame *f, const char *p, int n)
+{
+    int off = 0;
+
+    if (n <= 0)
+        return 0;
+    if (f->out_fd < 0)
+        return -1;
+    while (off < n) {
+        ssize_t w = write(f->out_fd, p + off, (size_t)(n - off));
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (int)w;
+    }
+    return off;
+}
+
+static int lcfr_same(LcFrame *f, int r, const char *line, int n)
+{
+    return f->prev_n[r] == n
+        && memcmp(f->prev[r], line, (size_t)n) == 0;
+}
+
+static void lcfr_remember(LcFrame *f, int r, const char *line, int n)
+{
+    if (n > LCFR_MAX_COLS + 1)
+        n = LCFR_MAX_COLS + 1;
+    memcpy(f->prev[r], line, (size_t)n);
+    f->prev_n[r] = n;
+}
+
+/* 全量重画：清屏 + 逐行定位写。 */
+static int lcfr_full(LcFrame *f)
+{
+    char line[LCFR_ROW_BUF] = { 0 };
+    char seq[32] = { 0 };
+    int r = 0;
+    int total = 0;
+    int k = 0;
+
+    k = snprintf(seq, sizeof seq, "\x1b[H\x1b[2J");
+    if (lcfr_write_all(f, seq, k) < 0)
+        return -1;
+    total += k;
+    for (r = 0; r < f->term_rows; r++) {
+        int n = 0;
+
+        if (r < f->nrows)
+            n = lcfr_encode(f, r, line, sizeof line);
+        k = snprintf(seq, sizeof seq, "\x1b[%d;1H\x1b[2K", r + 1);
+        if (lcfr_write_all(f, seq, k) < 0)
+            return -1;
+        total += k;
+        if (n > 0) {
+            if (lcfr_write_all(f, line, n) < 0)
+                return -1;
+            total += n;
+        }
+        if (r < f->nrows)
+            lcfr_remember(f, r, line, n);
+        else
+            f->prev_n[r] = 0;
+    }
+    f->prev_rows = f->nrows;
+    return total;
+}
+
+int lcfr_flush(LcFrame *f)
+{
+    char line[LCFR_ROW_BUF] = { 0 };
+    char seq[32] = { 0 };
+    int r = 0;
+    int dirty = 0;
+    int total = 0;
+    int full = 0;
+
+    if (!f)
+        return -1;
+    if (f->nrows > f->term_rows)
+        f->nrows = f->term_rows;
+    for (r = 0; r < f->nrows; r++) {
+        int n = lcfr_encode(f, r, line, sizeof line);
+
+        if (!lcfr_same(f, r, line, n))
+            dirty++;
+    }
+    full = f->force || f->prev_rows != f->nrows
+        || (f->nrows > 0 && dirty * 100 > f->nrows * 60);
+    if (!full && dirty == 0) {
+        f->last_bytes = 0;
+        f->last_dirty = 0;
+        return 0;
+    }
+    if (full) {
+        total = lcfr_full(f);
+    } else {
+        for (r = 0; r < f->nrows; r++) {
+            int n = lcfr_encode(f, r, line, sizeof line);
+            int k = 0;
+
+            if (lcfr_same(f, r, line, n))
+                continue;
+            k = snprintf(seq, sizeof seq, "\x1b[%d;1H\x1b[2K", r + 1);
+            if (lcfr_write_all(f, seq, k) < 0) {
+                f->force = 1;
+                return -1;
+            }
+            total += k;
+            if (lcfr_write_all(f, line, n) < 0) {
+                f->force = 1;
+                return -1;
+            }
+            total += n;
+            lcfr_remember(f, r, line, n);
+        }
+        for (r = f->nrows; r < f->prev_rows; r++) {
+            int k = snprintf(seq, sizeof seq, "\x1b[%d;1H\x1b[2K", r + 1);
+
+            if (lcfr_write_all(f, seq, k) < 0) {
+                f->force = 1;
+                return -1;
+            }
+            total += k;
+            f->prev_n[r] = 0;
+        }
+        f->prev_rows = f->nrows;
+    }
+    f->force = 0;
+    f->last_bytes = total;
+    f->last_dirty = dirty;
+    return total;
+}
+
+/* 纯文本快照：与画帧同一份段表、同一套裁剪规则，行间 '\n'，不含 ESC。 */
+int lcfr_snapshot(LcFrame *f, char *buf, int cap)
+{
+    int r = 0;
+    int n = 0;
+
+    if (!f || !buf || cap <= 0)
+        return 0;
+    buf[0] = 0;
+    for (r = 0; r < f->nrows; r++) {
+        LcFRow *row = &f->rows[r];
+        int limit = row->trunc ? f->cols - 1 : f->cols;
+        int cols = 0;
+        int k = 0;
+
+        for (k = 0; k < row->nseg; k++) {
+            LcSeg *sg = &f->segs[row->seg0 + k];
+            int i = 0;
+
+            while (i < sg->len) {
+                LcRune rn = lctx_rune(f->text + sg->off + i, sg->len - i);
+                int w = lctx_width(rn.cp);
+
+                if (rn.len <= 0 || rn.cp == '\n' || cols + w > limit)
+                    break;
+                if (n + rn.len >= cap)
+                    break;
+                memcpy(buf + n, f->text + sg->off + i, (size_t)rn.len);
+                n += rn.len;
+                cols += w;
+                i += rn.len;
+            }
+            if (i < sg->len)
+                break;
+        }
+        if (row->trunc && n + 3 < cap) {
+            memcpy(buf + n, "\xE2\x80\xA6", 3);
+            n += 3;
+        }
+        if (n + 1 >= cap)
+            break;
+        if (r + 1 < f->nrows)
+            buf[n++] = '\n';
+    }
+    buf[n] = 0;
+    return n;
+}
+
+/* ==== 测试 ==== */
+
+static int lcfr_read(int fd, char *buf, int cap)
+{
+    int n = (int)read(fd, buf, (size_t)(cap - 1));
+
+    if (n < 0)
+        n = 0;
+    buf[n] = 0;
+    return n;
+}
+
+test "一帧编码：文本、样式、换行" {
+    int fds[2] = { -1, -1 };
+    static LcFrame f;
+    char buf[2048] = { 0 };
+    char snap[512] = { 0 };
+    int n = 0;
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    lcfr_init(&f, fds[1], 10, 40, 0);
+    lcfr_begin(&f);
+    if (lcfr_row(&f, LCS_DEF, str("hello")) < 0)
+        return err(2, "加行失败");
+    lcfr_row(&f, LCS_ACCENT, str("世界"));
+    n = lcfr_flush(&f);
+    if (n <= 0 || f.last_dirty != 2)
+        return err(3, "首帧应当全量并写脏行");
+    lcfr_read(fds[0], buf, sizeof buf);
+    if (!str(buf).contains(str("hello")))
+        return err(4, "帧里没有 hello");
+    if (!str(buf).contains(str("世界")))
+        return err(5, "帧里没有中文");
+    lcfr_snapshot(&f, snap, sizeof snap);
+    if (!str(snap).eq(str("hello\n世界")))
+        return err(6, "快照与画帧不同源");
+    if (str(snap).find_char(0x1B) >= 0)
+        return err(7, "快照里不该有 ESC");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "帧 diff：没变就不写，变一行只重画一行" {
+    int fds[2] = { -1, -1 };
+    static LcFrame f;
+    char buf[2048] = { 0 };
+    int n = 0;
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    lcfr_init(&f, fds[1], 10, 40, 0);
+    lcfr_begin(&f);
+    lcfr_row(&f, LCS_DEF, str("aaa"));
+    lcfr_row(&f, LCS_DEF, str("bbb"));
+    n = lcfr_flush(&f);
+    if (n <= 0)
+        return err(2, "首帧应当写出");
+    lcfr_read(fds[0], buf, sizeof buf);
+    lcfr_begin(&f);
+    lcfr_row(&f, LCS_DEF, str("aaa"));
+    lcfr_row(&f, LCS_DEF, str("bbb"));
+    if (lcfr_flush(&f) != 0)
+        return err(3, "没变不该写字节");
+    lcfr_begin(&f);
+    lcfr_row(&f, LCS_DEF, str("aaa"));
+    lcfr_row(&f, LCS_DEF, str("ccc"));
+    n = lcfr_flush(&f);
+    if (n <= 0)
+        return err(4, "变了一行应当写");
+    lcfr_read(fds[0], buf, sizeof buf);
+    if (!str(buf).contains(str("\x1b[2;1H")))
+        return err(5, "只该定位到第二行");
+    if (str(buf).contains(str("\x1b[2J")))
+        return err(6, "一行变化不该全量");
+    if (str(buf).contains(str("aaa")))
+        return err(7, "没变的行不该重发");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "按显示列裁剪并补省略号" {
+    int fds[2] = { -1, -1 };
+    static LcFrame f;
+    char snap[512] = { 0 };
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    lcfr_init(&f, fds[1], 5, 10, 1);
+    lcfr_begin(&f);
+    lcfr_row(&f, LCS_DEF, str("0123456789abcdef"));
+    lcfr_row(&f, LCS_DEF, str("中中中中中中"));
+    lcfr_flush(&f);
+    lcfr_snapshot(&f, snap, sizeof snap);
+    {
+        int i = 0;
+        int start = 0;
+
+        for (i = 0; i <= (int)str(snap).count(); i++) {
+            if (i == (int)str(snap).count() || snap[i] == '\n') {
+                Str line = { (char[:]){ snap + start, i - start } };
+
+                if (lctx_cols(line) > 10)
+                    return err(2, "有一行超过 10 列");
+                start = i + 1;
+            }
+        }
+    }
+    if (!str(snap).contains(str("…")))
+        return err(3, "截断应当补省略号");
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "屏幕外的行不写，尺寸变化强制全量" {
+    int fds[2] = { -1, -1 };
+    static LcFrame f;
+    char snap[512] = { 0 };
+    int r = 0;
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    lcfr_init(&f, fds[1], 3, 20, 0);
+    lcfr_begin(&f);
+    for (r = 0; r < 6; r++)
+        lcfr_row(&f, LCS_DEF, str("row"));
+    lcfr_flush(&f);
+    lcfr_snapshot(&f, snap, sizeof snap);
+    if (f.nrows != 3)
+        return err(2, "帧行数应当被裁到 3");
+    lcfr_set_size(&f, 4, 20);
+    if (!f.force)
+        return err(3, "尺寸变化应当置 force");
+    lcfr_begin(&f);
+    lcfr_row(&f, LCS_DEF, str("row"));
+    if (lcfr_flush(&f) <= 0)
+        return err(4, "强制全量应当写出");
+    close(fds[0]);
+    close(fds[1]);
+}

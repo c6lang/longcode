@@ -8,7 +8,14 @@ sources:
   - src/lc/cfg.c6
   - src/lc/provider.c6
   - src/lc/agent.c6
+  - src/lc/term.c6
   - src/lc/tui.c6
+  - src/lc/tui/text.c6
+  - src/lc/tui/frame.c6
+  - src/lc/tui/keys.c6
+  - src/lc/tui/edit.c6
+  - src/lc/tui/model.c6
+  - src/lc/tui/view.c6
   - src/lc/llm.c6
   - src/lc/session.c6
   - src/lc/cli.c6

@@ -1,0 +1,472 @@
+/* lc/tui/text —— 显示文本的底层规则：UTF-8、显示列宽、折行、清洗。
+ *
+ * 屏幕上的每一个字节最终都从这里过一遍：
+ *   - `lctx_rune` 解一个码点（非法 UTF-8 折成 U+FFFD，len = 1）；
+ *   - `lctx_width` 给显示列宽（组合字符 0、宽字符 2、其余 1）；
+ *   - `lctx_cols` / `lctx_clip` / `lctx_fit` 按显示列算，不按字节；
+ *   - `lctx_line` 是折行游标（硬换行 + 按列折，尽量在空格处断）；
+ *   - `lctx_clean` 是外来字节的清洗闸门：ESC / NUL / 控制字符一律丢，
+ *     连续坏字节折成一个 `�` 并报字节数。
+ *
+ * 不变量：裁剪与折行不会把一个 UTF-8 字符切成两半；返回的字节都落在
+ * 调用方缓冲里，且 NUL 结尾。
+ */
+module lc.tui.text;
+
+#include <string.h>
+
+import std.core.types;
+import std.text.str;
+
+#define LCTX_REPL 0xFFFD
+
+/* 解出来一个码点；非法时 cp = U+FFFD、len = 1（保证游标一定前进） */
+struct LcRune {
+    int cp;
+    int len;
+};
+
+static int lctx_cont(int c)
+{
+    return (c & 0xC0) == 0x80;
+}
+
+LcRune lctx_rune(const char *p, int n)
+{
+    LcRune bad = { LCTX_REPL, 1 };
+    int b0 = 0;
+    int need = 0;
+    int cp = 0;
+    int i = 0;
+
+    if (!p || n <= 0) {
+        bad.len = 0;
+        return bad;
+    }
+    b0 = (int)(u8)p[0];
+    if (b0 < 0x80) {
+        bad.cp = b0;
+        bad.len = 1;
+        return bad;
+    }
+    if ((b0 & 0xE0) == 0xC0) {
+        need = 1;
+        cp = b0 & 0x1F;
+    } else if ((b0 & 0xF0) == 0xE0) {
+        need = 2;
+        cp = b0 & 0x0F;
+    } else if ((b0 & 0xF8) == 0xF0) {
+        need = 3;
+        cp = b0 & 0x07;
+    } else {
+        return bad;
+    }
+    if (n < need + 1)
+        return bad;
+    for (i = 1; i <= need; i++) {
+        int c = (int)(u8)p[i];
+
+        if (!lctx_cont(c))
+            return bad;
+        cp = (cp << 6) | (c & 0x3F);
+    }
+    if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800)
+        || (need == 3 && cp < 0x10000) || cp > 0x10FFFF
+        || (cp >= 0xD800 && cp <= 0xDFFF))
+        return bad;
+    bad.cp = cp;
+    bad.len = need + 1;
+    return bad;
+}
+
+int lctx_encode(int cp, char *dst, int cap)
+{
+    if (!dst || cap <= 0)
+        return 0;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+        return 0;
+    if (cp < 0x80) {
+        if (cap < 1)
+            return 0;
+        dst[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (cap < 2)
+            return 0;
+        dst[0] = (char)(0xC0 | (cp >> 6));
+        dst[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (cap < 3)
+            return 0;
+        dst[0] = (char)(0xE0 | (cp >> 12));
+        dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        dst[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cap < 4)
+        return 0;
+    dst[0] = (char)(0xF0 | (cp >> 18));
+    dst[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    dst[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    dst[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static int lctx_combining(int cp)
+{
+    return (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x0483 && cp <= 0x0489)
+        || (cp >= 0x1AB0 && cp <= 0x1AFF)
+        || (cp >= 0x1DC0 && cp <= 0x1DFF)
+        || (cp >= 0x20D0 && cp <= 0x20FF)
+        || (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+static int lctx_wide(int cp)
+{
+    return (cp >= 0x1100 && cp <= 0x115F)
+        || (cp >= 0x2E80 && cp <= 0x303E)
+        || (cp >= 0x3041 && cp <= 0x33FF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xA000 && cp <= 0xA4CF)
+        || (cp >= 0xA960 && cp <= 0xA97F)
+        || (cp >= 0xAC00 && cp <= 0xD7A3)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFE10 && cp <= 0xFE19)
+        || (cp >= 0xFE30 && cp <= 0xFE6F)
+        || (cp >= 0xFF00 && cp <= 0xFF60)
+        || (cp >= 0xFFE0 && cp <= 0xFFE6)
+        || (cp >= 0x1F300 && cp <= 0x1F64F)
+        || (cp >= 0x1F680 && cp <= 0x1F6FF)
+        || (cp >= 0x1F900 && cp <= 0x1F9FF)
+        || (cp >= 0x1FA70 && cp <= 0x1FAFF)
+        || (cp >= 0x20000 && cp <= 0x3FFFD);
+}
+
+int lctx_width(int cp)
+{
+    if (cp < 32 || cp == 0x7F)
+        return 0;
+    if (lctx_combining(cp))
+        return 0;
+    if (cp == 0x200B || cp == 0xFEFF || (cp >= 0x200C && cp <= 0x200F))
+        return 0;
+    if (cp >= 0xFE00 && cp <= 0xFE0F)
+        return 0;
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF)
+        return 0;
+    if (lctx_wide(cp))
+        return 2;
+    return 1;
+}
+
+int lctx_cols(Str s)
+{
+    int i = 0;
+    int cols = 0;
+
+    while (i < s.s.len) {
+        LcRune r = lctx_rune(s.s.data + i, s.s.len - i);
+
+        if (r.len <= 0)
+            break;
+        cols += lctx_width(r.cp);
+        i += r.len;
+    }
+    return cols;
+}
+
+/* 按显示列裁剪；截断时补 `…`（先减一列再裁）。返回写入字节数。 */
+int lctx_clip(Str s, int max_cols, char *dst, int cap)
+{
+    int total = 0;
+    int room = 0;
+    int i = 0;
+    int n = 0;
+    int cols = 0;
+    int cut = 0;
+
+    if (!dst || cap <= 0)
+        return 0;
+    dst[0] = 0;
+    if (max_cols <= 0)
+        return 0;
+    total = lctx_cols(s);
+    cut = total > max_cols;
+    room = cut ? max_cols - 1 : max_cols;
+    while (i < s.s.len) {
+        LcRune r = lctx_rune(s.s.data + i, s.s.len - i);
+        int w = lctx_width(r.cp);
+
+        if (r.len <= 0)
+            break;
+        if (cols + w > room)
+            break;
+        if (n + r.len >= cap)
+            break;
+        memcpy(dst + n, s.s.data + i, (size_t)r.len);
+        n += r.len;
+        cols += w;
+        i += r.len;
+    }
+    if (cut && n + 3 < cap) {
+        memcpy(dst + n, "\xE2\x80\xA6", 3);   /* U+2026 */
+        n += 3;
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* 裁剪 + 用空格补到恰好 cols 显示列（标题栏、信息行用）。 */
+int lctx_fit(Str s, int cols, char *dst, int cap)
+{
+    int n = 0;
+    int have = 0;
+    int total = 0;
+
+    if (!dst || cap <= 0)
+        return 0;
+    n = lctx_clip(s, cols, dst, cap);
+    have = lctx_cols((Str){ (char[:]){ dst, n } });
+    total = have;
+    while (total < cols && n + 1 < cap) {
+        dst[n++] = ' ';
+        total++;
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* 折行游标：从 *pos 起取下一行。返回 1 = 有一行，0 = 结束。
+ * 硬换行保留空行；宽度不够时至少前进一个字符，避免死循环。 */
+int lctx_line(Str s, int *pos, int width, Str *line)
+{
+    int start = 0;
+    int i = 0;
+    int cols = 0;
+    int space = -1;
+    int end = 0;
+
+    if (!line)
+        return 0;
+    line->s = (char[:]){ s.s.data, 0 };
+    if (!pos || width <= 0)
+        return 0;
+    start = *pos;
+    if (start < 0 || start >= s.s.len)
+        return 0;
+    i = start;
+    if (s.s.data[start] == '\n') {
+        *pos = start + 1;
+        return 1;
+    }
+    while (i < s.s.len) {
+        LcRune r = lctx_rune(s.s.data + i, s.s.len - i);
+        int w = 0;
+
+        if (r.len <= 0)
+            break;
+        if (r.cp == '\n')
+            break;
+        w = lctx_width(r.cp);
+        if (cols + w > width)
+            break;
+        if (r.cp == ' ')
+            space = i;
+        cols += w;
+        i += r.len;
+    }
+    if (i < s.s.len && s.s.data[i] != '\n' && space > start)
+        i = space;
+    if (i == start) {
+        LcRune r = lctx_rune(s.s.data + start, s.s.len - start);
+
+        i = start + (r.len > 0 ? r.len : 1);
+    }
+    end = i;
+    while (end > start && s.s.data[end - 1] == ' ')
+        end--;
+    line->s = (char[:]){ s.s.data + start, end - start };
+    if (i < s.s.len && s.s.data[i] == '\n')
+        i++;
+    else if (i < s.s.len && s.s.data[i] == ' ')
+        i++;
+    *pos = i;
+    return 1;
+}
+
+/* 外来字节的清洗闸门：ESC / NUL / 控制字符丢掉；连续坏 UTF-8 折成一个
+ * `�`，一段超过 8 字节时紧跟一句字节数。返回写入字节数，NUL 结尾。 */
+int lctx_clean(Str in, char *dst, int cap)
+{
+    int i = 0;
+    int n = 0;
+    int run = 0;
+
+    if (!dst || cap <= 0)
+        return 0;
+    dst[0] = 0;
+    while (i < in.s.len && n < cap - 1) {
+        int b = (int)(u8)in.s.data[i];
+        LcRune r = { 0 };
+
+        if (b == 0x1B) {
+            i++;
+            run = 0;
+            continue;
+        }
+        if (b == '\n' || b == '\t') {
+            dst[n++] = (char)b;
+            i++;
+            run = 0;
+            continue;
+        }
+        if (b < 0x20 || b == 0x7F) {
+            i++;
+            run = 0;
+            continue;
+        }
+        r = lctx_rune(in.s.data + i, in.s.len - i);
+        if (r.cp == LCTX_REPL && r.len == 1) {
+            i++;
+            run++;
+            if (run == 1) {
+                int k = lctx_encode(LCTX_REPL, dst + n, cap - n - 1);
+
+                if (k <= 0)
+                    break;
+                n += k;
+            }
+            continue;
+        }
+        if (run > 8) {
+            const char *suffix = f"…（{run} 字节非 UTF-8）";
+            int k = (int)strlen(suffix);
+
+            if (n + k >= cap - 1)
+                break;
+            memcpy(dst + n, suffix, (size_t)k);
+            n += k;
+        }
+        run = 0;
+        if (n + r.len >= cap)
+            break;
+        memcpy(dst + n, in.s.data + i, (size_t)r.len);
+        n += r.len;
+        i += r.len;
+    }
+    if (run > 8) {
+        const char *suffix = f"…（{run} 字节非 UTF-8）";
+        int k = (int)strlen(suffix);
+
+        if (n + k < cap - 1) {
+            memcpy(dst + n, suffix, (size_t)k);
+            n += k;
+        }
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* ==== 测试 ==== */
+
+test "UTF-8 解码：中文、emoji、非法字节" {
+    LcRune r = lctx_rune("中", 3);
+
+    if (r.cp != 0x4E2D || r.len != 3)
+        return err(1, "中文解码不对");
+    if (lctx_width(r.cp) != 2)
+        return err(2, "中文应当是两列");
+    r = lctx_rune("\xE4\xB8", 2);
+    if (r.cp != LCTX_REPL || r.len != 1)
+        return err(3, "半个汉字要折成 U+FFFD");
+    r = lctx_rune("\x80", 1);
+    if (r.cp != LCTX_REPL || r.len != 1)
+        return err(4, "续字节不能单独成字");
+    r = lctx_rune("\xF0\x9F\x98\x80", 4);
+    if (r.cp != 0x1F600 || r.len != 4 || lctx_width(r.cp) != 2)
+        return err(5, "emoji 解码/列宽不对");
+}
+
+test "显示列宽与裁剪" {
+    Str s = str("a中b");
+
+    if (lctx_cols(s) != 4)
+        return err(1, "a中b 应当是 4 列");
+    {
+        char buf[64] = { 0 };
+
+        lctx_clip(s, 3, buf, sizeof buf);
+        if (!str(buf).eq(str("a…")))
+            return err(2, "裁到 3 列应当是 a…");
+        lctx_clip(s, 2, buf, sizeof buf);
+        if (!str(buf).eq(str("a…")))
+            return err(3, "裁到 2 列应当是 a…");
+        lctx_clip(s, 0, buf, sizeof buf);
+        if (buf[0] != 0)
+            return err(4, "0 列应当为空");
+    }
+    {
+        char buf[64] = { 0 };
+
+        lctx_fit(str("ab"), 5, buf, sizeof buf);
+        if (!str(buf).eq(str("ab   ")))
+            return err(5, "补齐 5 列不对");
+    }
+}
+
+test "折行：硬换行、按列、单词边界" {
+    Str s = str("hello world\nnext line");
+    int pos = 0;
+    Str line = { 0 };
+    int n = 0;
+
+    if (!lctx_line(s, &pos, 7, &line))
+        return err(1, "第一行没出来");
+    if (!line.eq(str("hello")))
+        return err(2, "第一行应当是 hello");
+    if (!lctx_line(s, &pos, 7, &line) || !line.eq(str("world")))
+        return err(3, "第二行应当是 world");
+    if (!lctx_line(s, &pos, 7, &line) || !line.eq(str("next")))
+        return err(4, "第三行应当是 next");
+    if (!lctx_line(s, &pos, 7, &line) || !line.eq(str("line")))
+        return err(5, "第四行应当是 line");
+    if (lctx_line(s, &pos, 7, &line))
+        return err(6, "末尾不该再有行");
+    n = 0;
+    (void)n;
+}
+
+test "折行不切字符，并保证前进" {
+    Str s = str("中中中");
+    int pos = 0;
+    Str line = { 0 };
+    int rows = 0;
+
+    while (lctx_line(s, &pos, 3, &line) && rows < 10) {
+        if (lctx_cols(line) > 3)
+            return err(1, "行超过 3 列");
+        rows++;
+    }
+    if (rows != 3)
+        return err(2, "3 列下 3 个双宽字应当三行");
+}
+
+test "清洗：ESC、NUL、坏字节游程" {
+    char buf[256] = { 0 };
+    Str bad = str("ok \x1B[2J 一半\xE4\xB8 \x80\x80\x80\x80\x80\x80\x80\x80\x80 tail");
+
+    lctx_clean(bad, buf, sizeof buf);
+    if (str(buf).find_char(0x1B) >= 0)
+        return err(1, "清洗后不该有 ESC");
+    if (!str(buf).contains(str("ok")))
+        return err(2, "正常文本被丢了");
+    if (!str(buf).contains(str("非 UTF-8")))
+        return err(3, "坏字节游程没有报字节数");
+    if (!str(buf).contains(str("tail")))
+        return err(4, "尾部正常文本被丢了");
+}

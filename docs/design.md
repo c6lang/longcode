@@ -1,6 +1,6 @@
 # longcode 设计
 
-> 状态：0.1.0 · 骨架/工具/mock/HTTP/async TUI v0 已落地；本文回答「为什么长这样」，README 回答「怎么跑」。
+> 状态：0.1.0 · 骨架/工具/mock/HTTP/全屏 TUI 已落地；本文回答「为什么长这样」，README 回答「怎么跑」。
 
 ## 1. 定位与非目标
 
@@ -63,8 +63,15 @@ main.c6                  argv → 形态
         lc.tools.plan    plan/todo/memory/ask_user/done
       lc.verify          证据闸门
       lc.monitor         监工：worker 派发、台账、汇总
-      lc.session         事件日志（JSONL）与恢复
-    lc.tui               C6 async 控制台
+      lc.session         事件日志（JSONL）、事件环与 state.json 快照
+    lc.term              备用屏 / raw 模式 / 尺寸 / 私有输出 fd
+    lc.tui               C6 async 控制台编排（fork、按键、管道）
+      lc.tui.text        UTF-8 解码、显示列宽、折行、外来字节清洗
+      lc.tui.frame       行/段模型、SGR 编码、帧 diff、纯文本快照
+      lc.tui.keys        字节流 → 按键（CSI/SS3/鼠标/粘贴/半截序列）
+      lc.tui.edit        单行编辑（UTF-8 字符、显示列光标、历史）
+      lc.tui.model       转录环 + state.json 投影（按事件序号去重）
+      lc.tui.view        (模型, 尺寸) → 帧的纯函数
 ```
 
 模块名就是路径：`lc.tools.fs` 必须放在 `src/lc/tools/fs.c6`，首行
@@ -108,22 +115,28 @@ interface Tool {
 | `spawn_worker` / `worker_msg` / `worker_stop` | 监工（P4） |
 | `done` | 报完成；必须带 evidence |
 
-## 5. TUI：用 C6 async 写控制台
+## 5. TUI：全屏任务控制台
 
-调度模型是 C6 的**无栈协程 + 单线程事件循环**：
+调度仍是 C6 的**无栈协程 + 单线程事件循环**，但 agent 不再共享父进程
+内存：模型调用是阻塞 IO，fork 到子进程后父进程才能持续收按键、重绘。
 
-- `lc.tui.app` 里一个 `async int tui_main(void *st)` 做顶层；
-- `co input_task(&st); co agent_task(&st); co render_task(&st);`
-  三个顶层任务，最后由 `__c6_co_run()` 驱动；
-- 输入任务 `await c6_io(0, C6_CO_EV_READ)`，把按键解码成事件；
-- agent 任务在等模型/子进程时也 `await c6_io(fd, …)`，不阻塞渲染；
-- 渲染任务等事件通道与定时器，只在有变化时重绘；
-- 取消用 `acancel`/`abudget` 的安全点，`Esc` 叫停当前回合。
-
-v0 已用 `co` 起输入任务与 watcher 任务：输入任务在
-`await c6_io(0, EV_READ)` 上等按键，watcher 等子进程退出 pipe；`r` 把
-agent fork 到子进程，父进程通过 `.longcode/session.jsonl` 尾部事件显示进度，
-不阻塞渲染/按键。面板是纯函数 `(状态) → 文本`，可直接断言。
+- 父进程：备用屏 + raw 模式 + `dup` 的私有输出 fd（`lc.term`）；输入
+  任务 `await c6_io(0, EV_READ)`，键盘字节经 `lc.tui.keys` 解码；一个
+  fork 出来的 ticker 每 100ms 往管道写一字节，唤醒 tick 任务刷新
+  `state.json` 并重绘（运行时没有 timer 堆）；
+- 子进程：`lcagent_run`，父进程用三根管道控制——`ctl`（`y` 确认 /
+  `q` 取消）、`answer`（回答一行）、`done`（退出通知）；子进程的
+  stdout/stderr 指向 `/dev/null`，stdin 换成 `answer` 读端；
+- 状态：子进程每步原子写 `.longcode/state.json`（tmp + rename），内容
+  是 goal/plan/ask/证据/待办/worker/最近 64 条事件；父进程按事件序号
+  去重后投影成转录环；
+- 画面：`lc.tui.view` 是 `(模型, 尺寸, 输入) → 帧` 的纯函数，帧按
+  「行 + 段（样式, 长度）」编码，`lc.tui.frame` 只重画脏行（脏行超过
+  60% 或行数变化才全量），每行不超过终端列数；
+- 降级：不是 TTY，或窗口小于 32×8 时退回行模式；≥12 行显示快捷键行，
+  ≥10 行显示信息行，再矮先丢提示；
+- 细节（按键表、帧不变量、state.json schema）见
+  [tui-design.md](tui-design.md)。
 
 ## 6. 验证闸门
 

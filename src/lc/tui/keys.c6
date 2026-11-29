@@ -1,0 +1,763 @@
+/* lc/tui/keys —— 终端字节流 → 按键事件。
+ *
+ * 终端送来的是**字节**，不是键：方向键是 `ESC [ A` 三个字节，一个汉字是
+ * 三个字节，粘贴界标是六个字节。这里把它们折成 `LcKey`：
+ *
+ *   状态机：普通 →（ESC）→ ESC →（`[` / `O`）→ CSI / SS3 → 普通。
+ *   半截序列（ESC、ESC[1;、UTF-8 前两字节）跨 feed 留在状态里，下一次
+ *   feed 接着解；
+ *   普通态的字节先按控制表 `LCK_CTRL` 折成具名键，`>= 0x80` 的交给
+ *   `lctx_rune` 解码（UTF-8 只此一份实现，见 lc.tui.text）；
+ *   非法 UTF-8 折成 U+FFFD，且只吃 1 字节，保证一定前进。
+ *
+ *   - 粘贴只给界标（`LCK_PASTE_BEGIN` / `LCK_PASTE_END`）：界标之间的字节
+ *   照常解码，要不要按字面收是调用方的事。
+ *
+ * 不变量：
+ *   - 事件队列 128 格，满了丢**新**事件，未读的绝不覆盖；
+ *   - 所有缓冲、循环都有界（pend ≤ 8、单次 drain ≤ LCK_RUN_MAX 步）；
+ *   - `lck_feed` 只入队不出队，调用方用 `lck_next` 取；
+ *   - 单独的 ESC 不进队列，等 `lck_tick`（调用方每 100ms 一次）才落地。
+ *
+ * 命名：`lck_*` / `LCK_*`；无全局态，状态全落在调用方的 `LcKeys` 里。
+ */
+module lc.tui.keys;
+
+#include <string.h>
+
+import std.core.types;
+import lc.tui.text;
+
+#define LCK_REPL 0xFFFD     /* 非法 UTF-8 的替身码点 */
+#define LCK_EVQ 128         /* 事件队列容量：满了丢新事件 */
+#define LCK_PEND 8          /* 半截字节缓冲：UTF-8 最多占 3 个续字节 */
+#define LCK_CSI_MAX 4       /* CSI 参数最多记 4 格（只用前 3 格） */
+#define LCK_RUN_MAX 4096    /* 单次 drain 的最多步数（有界） */
+#define LCK_NUM_MAX 1000000 /* CSI 数字累加上限（防溢出） */
+
+enum LcKeyKind {
+    LCK_NONE = 0, LCK_CHAR, LCK_ENTER, LCK_NEWLINE, LCK_TAB, LCK_STAB,
+    LCK_BACKSPACE, LCK_DELETE, LCK_LEFT, LCK_RIGHT, LCK_UP, LCK_DOWN,
+    LCK_HOME, LCK_END, LCK_PGUP, LCK_PGDN, LCK_ESC,
+    LCK_CTRL_C, LCK_CTRL_D, LCK_CTRL_J, LCK_CTRL_K, LCK_CTRL_L,
+    LCK_CTRL_P, LCK_CTRL_U, LCK_CTRL_W,
+    LCK_F2, LCK_MOUSE_UP, LCK_MOUSE_DOWN,
+    LCK_PASTE_BEGIN, LCK_PASTE_END
+};
+
+/* cp 只在 LCK_CHAR 时有意义，其它键一律 0 */
+struct LcKey {
+    int kind;
+    int cp;
+};
+
+/* 解码状态：普通态之外都是「挂起的转义序列」 */
+#define LCK_ST_NONE 0
+#define LCK_ST_ESC 1
+#define LCK_ST_CSI 2
+#define LCK_ST_SS3 3
+#define LCK_ST_X10 4        /* 裸 ESC[M 之后要吞掉的 3 字节坐标 */
+
+struct LcKeys {
+    LcKey ev[LCK_EVQ];      /* 事件环形队列 */
+    int evh;                /* 队头下标 */
+    int evn;                /* 队列里的个数 */
+    int total;              /* 累计入队数（lck_feed 用它算增量） */
+    char pend[LCK_PEND];    /* 还没解完的字节（半截 UTF-8） */
+    int pendn;
+    int state;              /* LCK_ST_* */
+    int rawn;               /* 挂起的转义序列已吃掉的字节数（估算） */
+    int csi[LCK_CSI_MAX];   /* CSI 参数 */
+    int np;                 /* 已收几个参数 */
+    int num;                /* 当前这一格的数字累加 */
+    int have;               /* 当前这一格已经有数字 */
+    int ndig;               /* 整条序列收到过几个数字字节 */
+    int mouse;              /* CSI 里见过 '<'：SGR 鼠标 */
+    int x10;                /* X10 鼠标还要吞几个字节 */
+};
+
+/* 0x00..0x1F 的控制字节 → 事件；LCK_NONE = 这个字节不产生事件。
+ * 0x0a 按规则走 LCK_NEWLINE，所以 LCK_CTRL_J 是有意不达的号段位。 */
+static const int LCK_CTRL[32] = {
+    LCK_NONE, LCK_NONE, LCK_NONE, LCK_CTRL_C,
+    LCK_CTRL_D, LCK_NONE, LCK_NONE, LCK_NONE,
+    LCK_BACKSPACE, LCK_TAB, LCK_NEWLINE, LCK_CTRL_K,
+    LCK_CTRL_L, LCK_ENTER, LCK_NONE, LCK_NONE,
+    LCK_CTRL_P, LCK_NONE, LCK_NONE, LCK_NONE,
+    LCK_NONE, LCK_CTRL_U, LCK_NONE, LCK_CTRL_W,
+    LCK_NONE, LCK_NONE, LCK_NONE, LCK_ESC,
+    LCK_NONE, LCK_NONE, LCK_NONE, LCK_NONE,
+};
+
+static int lck_cont(int b)
+{
+    return (b & 0xC0) == 0x80;
+}
+
+/* UTF-8 首字节要求的整段长度；0 = 不是合法首字节（含孤立续字节）。 */
+static int lck_utf_need(int b)
+{
+    if (b < 0xC0)
+        return 0;
+    if ((b & 0xE0) == 0xC0)
+        return 2;
+    if ((b & 0xF0) == 0xE0)
+        return 3;
+    if ((b & 0xF8) == 0xF0)
+        return 4;
+    return 0;
+}
+
+void lck_init(LcKeys *k)
+{
+    if (!k)
+        return;
+    memset(k, 0, sizeof *k);
+    /* 每个格子写成明确的 {NONE, 0}，不靠 {0} 的隐式解释 */
+    foreach ((int i, LcKey v) = k->ev) {
+        (void)v;
+        k->ev[i] = (LcKey){ LCK_NONE, 0 };
+    }
+    k->state = LCK_ST_NONE;
+}
+
+/* 入队；队列满就丢这个新事件（不能覆盖未读的）。 */
+static void lck_push(LcKeys *k, int kind, int cp)
+{
+    int i = 0;
+
+    if (k->evn >= LCK_EVQ)
+        return;
+    i = (k->evh + k->evn) % LCK_EVQ;
+    k->ev[i] = (LcKey){ kind, cp };
+    k->evn++;
+    k->total++;
+}
+
+/* 丢掉 pend 最前面的 n 个字节，剩下的往前挪。 */
+static void lck_shift(LcKeys *k, int n)
+{
+    int i = 0;
+
+    if (n <= 0)
+        return;
+    if (n >= k->pendn) {
+        k->pendn = 0;
+        return;
+    }
+    for (i = n; i < k->pendn; i++)
+        k->pend[i - n] = k->pend[i];
+    k->pendn -= n;
+}
+
+/* CSI 参数归零（新开一条序列时用）。 */
+static void lck_csi_open(LcKeys *k)
+{
+    foreach ((int i, int v) = k->csi) {
+        (void)v;
+        k->csi[i] = 0;
+    }
+    k->np = 0;
+    k->num = 0;
+    k->have = 0;
+    k->ndig = 0;
+    k->mouse = 0;
+}
+
+/* 转义序列收尾：回普通态，参数清空。 */
+static void lck_end(LcKeys *k)
+{
+    k->state = LCK_ST_NONE;
+    k->rawn = 0;
+    lck_csi_open(k);
+}
+
+/* 普通态的一个字节（或一整段 UTF-8）。
+ * 返回消费的字节数；0 = 还差续字节，等下一次 feed。 */
+static int lck_plain(LcKeys *k, const char *p, int avail)
+{
+    int b = (int)(u8)p[0];
+    int need = 0;
+    int i = 0;
+    int kind = 0;
+    LcRune r = { 0 };
+
+    if (b >= 0x80) {
+        need = lck_utf_need(b);
+        if (need <= 0) {
+            lck_push(k, LCK_CHAR, LCK_REPL);
+            return 1;
+        }
+        if (avail < need) {
+            /* 已收到的续字节不对就当场判非法，别把后面的字符挂住 */
+            for (i = 1; i < avail; i++) {
+                if (!lck_cont((int)(u8)p[i])) {
+                    lck_push(k, LCK_CHAR, LCK_REPL);
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        r = lctx_rune(p, avail);
+        if (r.len == need) {
+            lck_push(k, LCK_CHAR, r.cp);
+            return need;
+        }
+        lck_push(k, LCK_CHAR, LCK_REPL);   /* 只吃 1 字节，其余下轮再说 */
+        return 1;
+    }
+    if (b == 0x1B) {
+        k->state = LCK_ST_ESC;
+        k->rawn = 1;
+        return 1;
+    }
+    if (b == 0x7F) {
+        lck_push(k, LCK_BACKSPACE, 0);
+        return 1;
+    }
+    if (b < 0x20) {
+        kind = LCK_CTRL[b];
+        if (kind != LCK_NONE)
+            lck_push(k, kind, 0);
+        return 1;
+    }
+    lck_push(k, LCK_CHAR, b);
+    return 1;
+}
+
+/* 把当前这一格的数字落下，开新的一格。 */
+static void lck_csi_put(LcKeys *k)
+{
+    if (k->np < LCK_CSI_MAX) {
+        k->csi[k->np] = k->num;
+        k->np++;
+    }
+    k->num = 0;
+    k->have = 0;
+}
+
+static int lck_csi_arg(LcKeys *k, int i)
+{
+    if (i < 0 || i >= k->np || i >= LCK_CSI_MAX)
+        return 0;
+    return k->csi[i];
+}
+
+/* SGR 鼠标：`ESC[<b;x;yM` 的 b。滚轮看 bit6，低两位 0/1 是滚上/滚下；
+ * 不带 bit6 的左键按下（低两位 0）按规矩忽略。 */
+static void lck_mouse(LcKeys *k, int b)
+{
+    int low = 0;
+
+    if ((b & 0x40) == 0)
+        return;
+    low = b & 3;
+    if (low == 0)
+        lck_push(k, LCK_MOUSE_UP, 0);
+    else if (low == 1)
+        lck_push(k, LCK_MOUSE_DOWN, 0);
+}
+
+/* `ESC[<n>~` 的具名键。 */
+static void lck_csi_tilde(LcKeys *k, int a)
+{
+    if (a == 1 || a == 7) {
+        lck_push(k, LCK_HOME, 0);
+        return;
+    }
+    if (a == 4 || a == 8) {
+        lck_push(k, LCK_END, 0);
+        return;
+    }
+    if (a == 3) {
+        lck_push(k, LCK_DELETE, 0);
+        return;
+    }
+    if (a == 5) {
+        lck_push(k, LCK_PGUP, 0);
+        return;
+    }
+    if (a == 6) {
+        lck_push(k, LCK_PGDN, 0);
+        return;
+    }
+    if (a == 12) {
+        lck_push(k, LCK_F2, 0);        /* F2 的 CSI 形态 */
+        return;
+    }
+    if (a == 200) {
+        lck_push(k, LCK_PASTE_BEGIN, 0);
+        return;
+    }
+    if (a == 201) {
+        lck_push(k, LCK_PASTE_END, 0);
+        return;
+    }
+    /* 11~14 的 F1/F3/F4 等：暂无事件，吃掉 */
+}
+
+/* CSI 的终结字节。参数先抓下来，再收尾（收尾会清参数）。 */
+static void lck_csi_final(LcKeys *k, int f)
+{
+    int a = 0;
+    int mouse = 0;
+    int ndig = 0;
+
+    lck_csi_put(k);
+    a = lck_csi_arg(k, 0);
+    mouse = k->mouse;
+    ndig = k->ndig;
+    lck_end(k);
+    if (f == 'A') {
+        lck_push(k, LCK_UP, 0);        /* 带修饰的 ESC[1;5A 也按 UP */
+        return;
+    }
+    if (f == 'B') {
+        lck_push(k, LCK_DOWN, 0);
+        return;
+    }
+    if (f == 'C') {
+        lck_push(k, LCK_RIGHT, 0);
+        return;
+    }
+    if (f == 'D') {
+        lck_push(k, LCK_LEFT, 0);
+        return;
+    }
+    if (f == 'H') {
+        lck_push(k, LCK_HOME, 0);
+        return;
+    }
+    if (f == 'F') {
+        lck_push(k, LCK_END, 0);
+        return;
+    }
+    if (f == 'Z') {
+        lck_push(k, LCK_STAB, 0);
+        return;
+    }
+    if (f == 'M' || f == 'm') {
+        if (mouse) {
+            lck_mouse(k, a);
+            return;
+        }
+        if (f == 'M' && ndig == 0) {
+            k->state = LCK_ST_X10;     /* 裸 ESC[M：后面还有 3 字节坐标 */
+            k->x10 = 3;
+            k->rawn = 3;
+        }
+        return;                        /* ESC[2M 之类：忽略 */
+    }
+    if (f == '~')
+        lck_csi_tilde(k, a);
+}
+
+/* ESC 之后的一个字节。返回消费的字节数（>= 1）。 */
+static int lck_esc(LcKeys *k, const char *p, int avail)
+{
+    int b = (int)(u8)p[0];
+
+    if (b == '[') {
+        k->state = LCK_ST_CSI;
+        lck_csi_open(k);
+        return 1;
+    }
+    if (b == 'O') {
+        k->state = LCK_ST_SS3;
+        return 1;
+    }
+    if (b == 0x0D || b == 0x0A) {
+        lck_end(k);
+        lck_push(k, LCK_NEWLINE, 0);   /* alt+回车：换行 */
+        return 1;
+    }
+    if (b == 0x1B) {
+        lck_push(k, LCK_ESC, 0);       /* ESC ESC：前一个落地，新的继续等 */
+        return 1;
+    }
+    /* alt+其它键：ESC 单独落地，这个字节按普通键再来一次 */
+    lck_end(k);
+    lck_push(k, LCK_ESC, 0);
+    return lck_plain(k, p, avail);
+}
+
+/* SS3（ESC O ?）：方向键、Home/End、F1~F4。 */
+static int lck_ss3(LcKeys *k, int b)
+{
+    lck_end(k);
+    if (b == 'A')
+        lck_push(k, LCK_UP, 0);
+    else if (b == 'B')
+        lck_push(k, LCK_DOWN, 0);
+    else if (b == 'C')
+        lck_push(k, LCK_RIGHT, 0);
+    else if (b == 'D')
+        lck_push(k, LCK_LEFT, 0);
+    else if (b == 'H')
+        lck_push(k, LCK_HOME, 0);
+    else if (b == 'F')
+        lck_push(k, LCK_END, 0);
+    else if (b == 'Q')
+        lck_push(k, LCK_F2, 0);
+    /* F1 / F3 / F4（P/R/S）与其它字节：吃掉，不崩 */
+    return 1;
+}
+
+/* CSI 的参数区（`ESC [` 之后）。 */
+static int lck_csi_byte(LcKeys *k, int b)
+{
+    if (b >= '0' && b <= '9') {
+        k->num = k->num * 10 + (b - '0');
+        if (k->num > LCK_NUM_MAX)
+            k->num = LCK_NUM_MAX;      /* 有界：长数字不溢出 */
+        k->have = 1;
+        k->ndig++;
+        return 1;
+    }
+    if (b == ';') {
+        lck_csi_put(k);
+        return 1;
+    }
+    if (b == '<' && k->np == 0 && !k->have) {
+        k->mouse = 1;                  /* SGR 鼠标：ESC[<b;x;yM */
+        return 1;
+    }
+    if (b == 0x1B) {
+        lck_end(k);                    /* 序列被打断：这条作废，重开 ESC */
+        k->state = LCK_ST_ESC;
+        k->rawn = 1;
+        return 1;
+    }
+    if (b < 0x40)                      /* 私有前缀 ? > = 与中间字节 */
+        return 1;
+    lck_csi_final(k, b);
+    return 1;
+}
+
+/* X10 鼠标：`ESC[M` 之后的 3 个坐标字节整段吃掉。 */
+static int lck_x10(LcKeys *k)
+{
+    k->x10--;
+    if (k->rawn > 0)
+        k->rawn--;
+    if (k->x10 <= 0)
+        lck_end(k);
+    return 1;
+}
+
+/* 按当前状态解一个字节。返回消费的字节数；0 = 等更多字节。 */
+static int lck_step(LcKeys *k, const char *p, int avail)
+{
+    int b = (int)(u8)p[0];
+
+    if (k->state == LCK_ST_NONE)
+        return lck_plain(k, p, avail);
+    if (k->state == LCK_ST_X10)
+        return lck_x10(k);
+    k->rawn++;                         /* 这个字节属于挂起的转义序列 */
+    if (k->state == LCK_ST_ESC)
+        return lck_esc(k, p, avail);
+    if (k->state == LCK_ST_SS3)
+        return lck_ss3(k, b);
+    return lck_csi_byte(k, b);
+}
+
+/* 把 pend 里能解的字节都解掉，剩下的前移。 */
+static void lck_run(LcKeys *k)
+{
+    int off = 0;
+    int guard = 0;
+
+    while (off < k->pendn && guard < LCK_RUN_MAX) {
+        int used = lck_step(k, k->pend + off, k->pendn - off);
+
+        guard++;
+        if (used <= 0)
+            break;                     /* 等续字节 */
+        off += used;
+    }
+    lck_shift(k, off);
+}
+
+int lck_feed(LcKeys *k, const char *buf, int n)
+{
+    int before = 0;
+    int i = 0;
+
+    if (!k || !buf || n <= 0)
+        return 0;
+    before = k->total;
+    for (i = 0; i < n; i++) {
+        if (k->pendn >= LCK_PEND)
+            lck_shift(k, 1);           /* 满：丢最老的一字节，绝不越界 */
+        k->pend[k->pendn] = buf[i];
+        k->pendn++;
+        lck_run(k);
+    }
+    return k->total - before;
+}
+
+int lck_next(LcKeys *k, LcKey *out)
+{
+    if (!k || !out || k->evn <= 0)
+        return 0;
+    *out = k->ev[k->evh];
+    k->evh = (k->evh + 1) % LCK_EVQ;
+    k->evn--;
+    return 1;
+}
+
+int lck_tick(LcKeys *k)
+{
+    int before = 0;
+
+    if (!k || k->state != LCK_ST_ESC)
+        return 0;
+    before = k->total;
+    lck_end(k);
+    lck_push(k, LCK_ESC, 0);
+    return k->total - before;
+}
+
+/* 还有几个输入字节没变成事件（挂起的转义序列与半截 UTF-8 都算）。 */
+int lck_pending(LcKeys *k)
+{
+    if (!k)
+        return 0;
+    return k->pendn + k->rawn;
+}
+
+/* ==== 测试 ==== */
+
+test "abc 出三个 LCK_CHAR，码点对" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+    const char *abc = "abc";
+    int i = 0;
+
+    lck_init(&k);
+    if (lck_feed(&k, abc, 3) != 3)
+        return err(1, "abc 应当入队 3 个事件");
+    for (i = 0; i < 3; i++) {
+        if (!lck_next(&k, &key))
+            return err(2, f"取第 {i} 个事件失败");
+        if (key.kind != LCK_CHAR)
+            return err(3, "应当是 LCK_CHAR");
+        if (key.cp != (int)(u8)abc[i])
+            return err(4, "码点不对");
+    }
+    if (lck_next(&k, &key) != 0)
+        return err(5, "取完三个之后队列应当空了");
+}
+
+test "ESC[A 整段/拆开都出 UP；裸 ESC 等 tick" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[A", 3);
+    if (!lck_next(&k, &key) || key.kind != LCK_UP)
+        return err(1, "整段 ESC[A 应当出 LCK_UP");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B", 1);
+    if (lck_next(&k, &key) != 0)
+        return err(2, "单独的 ESC 在 tick 前不该出事件");
+    (void)lck_feed(&k, "[A", 2);
+    if (!lck_next(&k, &key) || key.kind != LCK_UP)
+        return err(3, "拆开喂 ESC + [A 应当出 LCK_UP");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B", 1);
+    if (lck_pending(&k) != 1)
+        return err(4, "裸 ESC 应当挂起 1 字节");
+    if (lck_tick(&k) != 1)
+        return err(5, "tick 应当落下 1 个事件");
+    if (!lck_next(&k, &key) || key.kind != LCK_ESC)
+        return err(6, "tick 后应当出 LCK_ESC");
+    if (lck_tick(&k) != 0)
+        return err(7, "没有挂起的 ESC 时 tick 不该出事件");
+}
+
+test "中文 1+2 字节两次 feed 出一个 CHAR" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+    const char *z = "中";
+
+    lck_init(&k);
+    (void)lck_feed(&k, z, 1);
+    if (lck_next(&k, &key) != 0)
+        return err(1, "半个汉字不该出事件");
+    if (lck_pending(&k) != 1)
+        return err(2, "半个汉字应当挂起 1 字节");
+    (void)lck_feed(&k, z + 1, 2);
+    if (!lck_next(&k, &key) || key.kind != LCK_CHAR)
+        return err(3, "补全后应当出一个 LCK_CHAR");
+    if (key.cp != 0x4E2D)
+        return err(4, "码点应当是 0x4E2D");
+    if (lck_next(&k, &key) != 0)
+        return err(5, "一个汉字只该出一个事件");
+}
+
+test "控制字节：ctrl+c / DEL / TAB / CR / LF" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+    char c = 0x03;
+
+    lck_init(&k);
+    (void)lck_feed(&k, &c, 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_CTRL_C)
+        return err(1, "0x03 应当是 LCK_CTRL_C");
+    c = 0x7F;
+    (void)lck_feed(&k, &c, 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_BACKSPACE)
+        return err(2, "0x7f 应当是 LCK_BACKSPACE");
+    c = 0x09;
+    (void)lck_feed(&k, &c, 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_TAB)
+        return err(3, "0x09 应当是 LCK_TAB");
+    c = 0x0D;
+    (void)lck_feed(&k, &c, 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_ENTER)
+        return err(4, "0x0d 应当是 LCK_ENTER");
+    c = 0x0A;
+    (void)lck_feed(&k, &c, 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_NEWLINE)
+        return err(5, "0x0a 应当是 LCK_NEWLINE");
+}
+
+test "带修饰的方向键与 SS3 都有确定行为" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[1;5A", 6);
+    if (!lck_next(&k, &key) || key.kind != LCK_UP)
+        return err(1, "ESC[1;5A 应当确定地出 LCK_UP");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1BOQ", 3);
+    if (!lck_next(&k, &key) || key.kind != LCK_F2)
+        return err(2, "SS3 的 F2（ESC O Q）应当出 LCK_F2");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1BOH", 3);
+    if (!lck_next(&k, &key) || key.kind != LCK_HOME)
+        return err(3, "SS3 的 Home（ESC O H）应当出 LCK_HOME");
+    if (lck_next(&k, &key) != 0)
+        return err(4, "SS3 之后不该再有事件");
+}
+
+test "SGR 鼠标滚轮：64 上、65 下、左键忽略" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[<64;10;5M", 11);
+    if (!lck_next(&k, &key) || key.kind != LCK_MOUSE_UP)
+        return err(1, "ESC[<64;10;5M 应当是 LCK_MOUSE_UP");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[<65;10;5M", 11);
+    if (!lck_next(&k, &key) || key.kind != LCK_MOUSE_DOWN)
+        return err(2, "ESC[<65;10;5M 应当是 LCK_MOUSE_DOWN");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[<0;10;5M", 10);
+    if (lck_next(&k, &key) != 0)
+        return err(3, "左键按下应当被忽略");
+}
+
+test "括起粘贴的界标" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[200~", 6);
+    if (!lck_next(&k, &key) || key.kind != LCK_PASTE_BEGIN)
+        return err(1, "ESC[200~ 应当是 LCK_PASTE_BEGIN");
+    (void)lck_feed(&k, "\x1B[201~", 6);
+    if (!lck_next(&k, &key) || key.kind != LCK_PASTE_END)
+        return err(2, "ESC[201~ 应当是 LCK_PASTE_END");
+}
+
+test "Delete / PgUp / PgDn" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[3~", 4);
+    if (!lck_next(&k, &key) || key.kind != LCK_DELETE)
+        return err(1, "ESC[3~ 应当是 LCK_DELETE");
+    (void)lck_feed(&k, "\x1B[5~", 4);
+    if (!lck_next(&k, &key) || key.kind != LCK_PGUP)
+        return err(2, "ESC[5~ 应当是 LCK_PGUP");
+    (void)lck_feed(&k, "\x1B[6~", 4);
+    if (!lck_next(&k, &key) || key.kind != LCK_PGDN)
+        return err(3, "ESC[6~ 应当是 LCK_PGDN");
+}
+
+test "非法字节折 U+FFFD 且不丢后面的字符" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x80" "a", 2);
+    if (!lck_next(&k, &key) || key.kind != LCK_CHAR)
+        return err(1, "0x80 应当出一个 LCK_CHAR");
+    if (key.cp != 0xFFFD)
+        return err(2, "码点应当是 0xFFFD");
+    if (!lck_next(&k, &key) || key.kind != LCK_CHAR || key.cp != 'a')
+        return err(3, "0x80 后面的 'a' 不能被丢掉");
+    if (lck_next(&k, &key) != 0)
+        return err(4, "不该再有多余事件");
+}
+
+test "alt+回车、Home/End 变体与私有序列" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B\x0D", 2);       /* alt+回车 */
+    if (!lck_next(&k, &key) || key.kind != LCK_NEWLINE)
+        return err(1, "ESC CR 应当是 LCK_NEWLINE");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B\x0A", 2);
+    if (!lck_next(&k, &key) || key.kind != LCK_NEWLINE)
+        return err(2, "ESC LF 应当也是 LCK_NEWLINE");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[7~", 4);
+    if (!lck_next(&k, &key) || key.kind != LCK_HOME)
+        return err(3, "ESC[7~ 应当是 LCK_HOME");
+    (void)lck_feed(&k, "\x1B[8~", 4);
+    if (!lck_next(&k, &key) || key.kind != LCK_END)
+        return err(4, "ESC[8~ 应当是 LCK_END");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[?25h", 6);      /* 显隐光标：不产生事件 */
+    if (lck_next(&k, &key) != 0)
+        return err(5, "私有序列 ESC[?25h 不该出事件");
+    (void)lck_feed(&k, "x", 1);
+    if (!lck_next(&k, &key) || key.kind != LCK_CHAR || key.cp != 'x')
+        return err(6, "私有序列之后 'x' 必须照常解出来");
+    lck_init(&k);
+    (void)lck_feed(&k, "\x1B[11~", 5);
+    (void)lck_feed(&k, "\x1B[13~", 5);
+    (void)lck_feed(&k, "\x1B[14~", 5);
+    if (lck_next(&k, &key) != 0)
+        return err(7, "F1/F3/F4 若干不得崩，也不该出事件");
+}
+
+test "事件队列满 128 后丢新事件，不覆盖未读" {
+    LcKeys k = { 0 };
+    LcKey key = { 0 };
+    char buf[200] = { 0 };
+    int i = 0;
+
+    lck_init(&k);
+    for (i = 0; i < 200; i++)
+        buf[i] = 'a';
+    if (lck_feed(&k, buf, 200) != LCK_EVQ)
+        return err(1, "队列满之后只该入队 128 个");
+    for (i = 0; i < LCK_EVQ; i++) {
+        if (!lck_next(&k, &key) || key.kind != LCK_CHAR)
+            return err(2, "前 128 个必须是 LCK_CHAR");
+        if (key.cp != 'a')
+            return err(3, "前 128 个的码点必须是 'a'");
+    }
+    if (lck_next(&k, &key) != 0)
+        return err(4, "128 个之后队列应当空");
+}

@@ -1,0 +1,299 @@
+/* lc/term —— 全屏 TUI 的终端侧：备用屏幕、原始模式、尺寸、私有输出 fd。
+ *
+ * 这是整个 TUI 里**唯一直接写终端字节**的层（参考 uya-agent 的
+ * `term/tui/frame.uya` 与 `term/tty.uya`）：
+ *
+ *   - `enter` 先 `dup(1)` 拿一个私有 fd —— 之后 agent 子进程重定向 stdout
+ *     也污染不了画面；再进备用屏幕、关自动折行、隐藏光标、开括号粘贴，
+ *     最后把 stdin 切到原始模式；
+ *   - `leave` 是严格逆序，**可重复调用**：停粘贴 → 显光标 → 开折行 →
+ *     退备用屏幕 → 恢复 termios；
+ *   - `resize` 每次 tick 都查一次（不装 SIGWINCH：信号会打断事件循环的
+ *     poll，反而把 TUI 弄死）；
+ *   - `write` 是短写/ EINTR 都重试的循环，绝不接受半帧；
+ *   - `title` 设窗口标题，控制字符先丢掉。
+ *
+ * 不变量：`active == 0` 时任何写终端都是空操作；退出路径永远先恢复
+ * 终端再让调用方打印。
+ */
+#define _XOPEN_SOURCE 600
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+import std.core.types;
+import std.text.str;
+import std.os.tty;
+
+enum Error {
+    LCTERM_ENOTTY = 1,      /* stdin/stdout 不是终端 */
+    LCTERM_ERAW = 2,        /* 进不了原始模式 */
+    LCTERM_EWRITE = 3,      /* 终端写失败 */
+};
+
+#define LCTERM_ALT_ON   "\x1b[?1049h"
+#define LCTERM_ALT_OFF  "\x1b[?1049l"
+#define LCTERM_CUR_OFF  "\x1b[?25l"
+#define LCTERM_CUR_ON   "\x1b[?25h"
+#define LCTERM_WRAP_OFF "\x1b[?7l"
+#define LCTERM_WRAP_ON  "\x1b[?7h"
+#define LCTERM_PASTE_ON "\x1b[?2004h"
+#define LCTERM_PASTE_OFF "\x1b[?2004l"
+
+#define LCTERM_DEF_ROWS 24
+#define LCTERM_DEF_COLS 80
+
+struct LcTerm {
+    int in_fd;
+    int out_fd;
+    int rows;
+    int cols;
+    int active;
+    int color;
+    TtyMode mode;
+};
+
+/* 颜色：NO_COLOR 或 TERM=dumb 时关；其余情况默认开。 */
+static int lcterm_want_color(void)
+{
+    const char *no = getenv("NO_COLOR");
+    const char *term = getenv("TERM");
+
+    if (no != 0 && no[0] != 0)
+        return 0;
+    if (term != 0 && strcmp(term, "dumb") == 0)
+        return 0;
+    return 1;
+}
+
+static int lcterm_raw_write(LcTerm *t, const char *p, int n)
+{
+    int off = 0;
+
+    while (off < n) {
+        ssize_t w = write(t->out_fd, p + off, (size_t)(n - off));
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (int)w;
+    }
+    return off;
+}
+
+int lcterm_write(LcTerm *t, const char *p, int n)
+{
+    if (!t || !t->active || !p || n <= 0)
+        return 0;
+    return lcterm_raw_write(t, p, n);
+}
+
+int lcterm_write_str(LcTerm *t, Str s)
+{
+    if (!t || !t->active)
+        return 0;
+    return lcterm_raw_write(t, s.s.data, s.s.len);
+}
+
+/* 刷新尺寸；变了返回 1。取不到就用 24×80（伪终端/管道兜底）。 */
+int lcterm_resize(LcTerm *t)
+{
+    int rows = 0;
+    int cols = 0;
+    int old_rows = 0;
+    int old_cols = 0;
+
+    if (!t)
+        return 0;
+    old_rows = t->rows;
+    old_cols = t->cols;
+    if (!size(t->in_fd, &rows, &cols) || rows <= 0 || cols <= 0) {
+        rows = LCTERM_DEF_ROWS;
+        cols = LCTERM_DEF_COLS;
+    }
+    t->rows = rows;
+    t->cols = cols;
+    return rows != old_rows || cols != old_cols;
+}
+
+void lcterm_leave(LcTerm *t);
+
+/* 进全屏：备用屏幕 + 关折行 + 藏光标 + 括号粘贴 + 原始模式。 */
+int!error lcterm_enter(LcTerm *t, int in_fd, int out_fd)
+{
+    int fd = -1;
+
+    if (!t || in_fd < 0 || out_fd < 0)
+        return err(LCTERM_ENOTTY, "终端 fd 无效");
+    memset(t, 0, sizeof *t);
+    t->in_fd = in_fd;
+    t->out_fd = -1;
+    if (!is_tty(in_fd) || !is_tty(out_fd))
+        return err(LCTERM_ENOTTY, "标准输入/输出不是终端");
+    fd = dup(out_fd);
+    if (fd < 0)
+        return err(LCTERM_ENOTTY, "复制终端 fd 失败");
+    t->out_fd = fd;
+    t->color = lcterm_want_color();
+    (void)lcterm_resize(t);
+    if (!t->mode.raw(in_fd)) {
+        close(t->out_fd);
+        t->out_fd = -1;
+        return err(LCTERM_ERAW, "进不了终端原始模式");
+    }
+    t->active = 1;
+    if (lcterm_raw_write(t, LCTERM_ALT_ON, (int)strlen(LCTERM_ALT_ON)) < 0
+        || lcterm_raw_write(t, LCTERM_CUR_OFF,
+                            (int)strlen(LCTERM_CUR_OFF)) < 0
+        || lcterm_raw_write(t, LCTERM_WRAP_OFF,
+                            (int)strlen(LCTERM_WRAP_OFF)) < 0
+        || lcterm_raw_write(t, LCTERM_PASTE_ON,
+                            (int)strlen(LCTERM_PASTE_ON)) < 0) {
+        lcterm_leave(t);
+        return err(LCTERM_EWRITE, "写终端失败");
+    }
+    return 0;
+}
+
+/* 退全屏：严格逆序、可重复调用。 */
+void lcterm_leave(LcTerm *t)
+{
+    if (!t)
+        return;
+    if (t->active && t->out_fd >= 0) {
+        (void)lcterm_raw_write(t, LCTERM_PASTE_OFF,
+                               (int)strlen(LCTERM_PASTE_OFF));
+        (void)lcterm_raw_write(t, LCTERM_CUR_ON,
+                               (int)strlen(LCTERM_CUR_ON));
+        (void)lcterm_raw_write(t, LCTERM_WRAP_ON,
+                               (int)strlen(LCTERM_WRAP_ON));
+        (void)lcterm_raw_write(t, LCTERM_ALT_OFF,
+                               (int)strlen(LCTERM_ALT_OFF));
+        t->active = 0;
+    }
+    (void)t->mode.restore();
+    if (t->out_fd >= 0) {
+        close(t->out_fd);
+        t->out_fd = -1;
+    }
+}
+
+/* 窗口标题（OSC 0）；控制字符丢掉，最长 120 字节。 */
+int lcterm_title(LcTerm *t, Str title)
+{
+    char clean[128] = { 0 };
+    char seq[160] = { 0 };
+    int i = 0;
+    int n = 0;
+
+    if (!t || !t->active)
+        return 0;
+    for (i = 0; i < title.s.len && n < (int)sizeof clean - 1; i++) {
+        u8 c = (u8)title.s.data[i];
+
+        if (c < 32 || c == 127)
+            continue;
+        clean[n++] = (char)c;
+    }
+    clean[n] = 0;
+    n = snprintf(seq, sizeof seq, "\x1b]0;%s\x07", clean);
+    if (n <= 0)
+        return 0;
+    return lcterm_raw_write(t, seq, n);
+}
+
+/* ==== 测试 ==== */
+
+test "非终端：进不了全屏" {
+    LcTerm t = { 0 };
+    int fds[2] = { -1, -1 };
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    lcterm_enter(&t, fds[0], fds[1]) catch e {
+        if (e.id != LCTERM_ENOTTY)
+            return err(2, "错误码不对");
+        close(fds[0]);
+        close(fds[1]);
+        return 0;
+    };
+    close(fds[0]);
+    close(fds[1]);
+    return err(3, "管道上不该进全屏");
+}
+
+test "伪终端：进屏序列、尺寸、原始模式、退屏恢复" {
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    int slave = -1;
+    char *name = 0;
+    char buf[4096] = { 0 };
+    int n = 0;
+    LcTerm t = { 0 };
+
+    if (master < 0)
+        return 0;                       /* 环境里没有 /dev/pts：跳过 */
+    if (grantpt(master) != 0 || unlockpt(master) != 0)
+        return err(1, "grantpt/unlockpt");
+    name = ptsname(master);
+    if (!name)
+        return err(2, "ptsname");
+    slave = open(name, O_RDWR | O_NOCTTY);
+    if (slave < 0)
+        return err(3, "打开从端");
+    if (!set_size(slave, 24, 80))
+        return err(4, "设置窗口大小");
+    try lcterm_enter(&t, slave, slave);
+    if (!t.active || t.rows != 24 || t.cols != 80)
+        return err(5, "进屏后的尺寸/状态不对");
+    n = (int)read(master, buf, sizeof buf - 1);
+    if (n <= 0)
+        return err(6, "终端没收到进屏序列");
+    buf[n] = 0;
+    if (!str(buf).contains(S("\x1b[?1049h")))
+        return err(7, "缺备用屏幕序列");
+    if (!str(buf).contains(S("\x1b[?7l")))
+        return err(8, "缺关自动折行序列");
+    if (!str(buf).contains(S("\x1b[?25l")))
+        return err(9, "缺藏光标序列");
+    /* 原始模式：写两个字节立刻能读到两个字节 */
+    if (write(master, "hi", 2) != 2)
+        return err(10, "往主端写");
+    memset(buf, 0, sizeof buf);
+    if (read(slave, buf, 2) != 2 || buf[0] != 'h' || buf[1] != 'i')
+        return err(11, "原始模式下应当立刻读到两个字节");
+    lcterm_leave(&t);
+    if (t.active)
+        return err(12, "退屏后不该是 active");
+    memset(buf, 0, sizeof buf);
+    n = (int)read(master, buf, sizeof buf - 1);
+    if (n <= 0)
+        return err(13, "终端没收到退屏序列");
+    buf[n] = 0;
+    if (!str(buf).contains(S("\x1b[?1049l")))
+        return err(14, "缺退备用屏幕序列");
+    if (!str(buf).contains(S("\x1b[?7h")))
+        return err(15, "缺恢复自动折行序列");
+    lcterm_leave(&t);                    /* 重复退出安全 */
+    close(slave);
+    close(master);
+}
+
+test "标题丢掉控制字符" {
+    LcTerm t = { 0 };
+    int fds[2] = { -1, -1 };
+
+    if (pipe(fds) != 0)
+        return err(1, "pipe");
+    t.out_fd = fds[1];
+    t.active = 1;
+    if (lcterm_title(&t, str("a\x1b[2Jb")) <= 0)
+        return err(2, "标题没写出去");
+    close(fds[0]);
+    close(fds[1]);
+}

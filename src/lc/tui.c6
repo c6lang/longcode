@@ -1,15 +1,26 @@
-/* lc/tui —— 异步控制台（v0）。
+/* lc/tui —— 全屏控制台编排。
  *
- * 一个 `async` 循环：画面板 → `await c6_io(0, EV_READ)` 等按键 → 处理。
- * `r` 把 agent 放到 fork 出来的子进程里跑，父进程只等退出 pipe 并继续接收
- * 按键/重绘；会话事件从 JSONL 末尾回读。支持 y 确认、r 开工、q 退出。
+ * 父进程独占终端：备用屏 + raw 模式 + 私有输出 fd（lc.term），键盘字节
+ * 流交给 lc.tui.keys 解码，编辑缓冲在 lc.tui.edit，画面由 lc.tui.view
+ * 从 lc.tui.model 投影，帧 diff 交给 lc.tui.frame。agent 跑在 fork 出来
+ * 的子进程里：模型调用是阻塞 IO，放在父进程会把键盘/重绘一起卡死。
+ *
+ * 父子之间只有三根管道，不共享可变内存：
+ *   - ctl：父 → 子，'y' 确认计划、'q' 取消；
+ *   - answer：父 → 子，用户回答一行；
+ *   - done：子 → 父，退出通知（附退出码）。
+ * 状态靠子进程每步原子写的 `.longcode/state.json`，父进程每 100ms 读
+ * 一次并投影；去重靠事件序号。ticker 进程只负责定时敲一下管道，因为
+ * 这套异步运行时没有 timer 堆。
  */
 module lc.tui;
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "lc/str.h"
@@ -17,6 +28,7 @@ module lc.tui;
 import std.core.types;
 import std.text.str;
 import std.async.aio;
+import std.os.tty;
 import lc.cfg;
 import lc.llm;
 import lc.agent;
@@ -24,250 +36,729 @@ import lc.state;
 import lc.verify;
 import lc.monitor;
 import lc.session;
+import lc.term;
+import lc.tui.text;
+import lc.tui.frame;
+import lc.tui.keys;
+import lc.tui.edit;
+import lc.tui.model;
+import lc.tui.view;
+
+#define LCTUI_BUF 512
+#define LCTUI_MSG 256
+#define LCTUI_SAVED 8192
+#define LCTUI_TICK_MS 100
+#define LCTUI_MIN_COLS 32
+#define LCTUI_MIN_ROWS 8
 
 struct LcTui {
     LcAgent *ag;
     LcConfig *cfg;
-    Str task;
-    Str last;
+    int in_fd;
+    int out_fd;
+    LcTerm term;
+    LcKeys keys;
+    LcEdit edit;
+    LcModel model;
+    LcView view;
     int quit;
+    int asked;
+    int was_asked;
+    int running;
+    int confirmed;
     int child_pid;
-    int watch_fd;
-    char msg[256];
-    char event[512];
-    Str last_event;
+    int ctl_w;
+    int ans_w;
+    int done_fd;
+    int tick_fd;
+    int ticker_pid;
+    char saved[LCTUI_SAVED];
+    int saved_len;
 };
 
-/* 从 JSONL 会话里读最后一行给父进程显示（子进程只写不共享内存）。 */
-static void lctui_tail(LcTui *t)
-{
-    char line[512] = { 0 };
-    char last[512] = { 0 };
-    FILE *f = 0;
+/* ==== 小工具 ==== */
 
-    if (t->ag == 0 || t->ag->sess == 0 || t->ag->sess->path[0] == 0)
-        return;
-    f = fopen(t->ag->sess->path, "rb");
-    if (f == 0)
-        return;
-    while (fgets(line, sizeof line, f) != 0)
-        snprintf(last, sizeof last, "%s", line);
-    fclose(f);
-    snprintf(t->event, sizeof t->event, "%s", last);
-    t->last_event = str(t->event);
+static Str lctui_input(LcTui *t)
+{
+    return (Str){ (char[:]){ t->edit.buf, t->edit.len } };
 }
 
-static void lctui_line(FILE *out, Str label, Str value)
+static void lctui_tip(LcTui *t, Str s)
 {
-    fprintf(out, "  %-8.*s %.*s\n", label.s.len, label.s.data,
-            value.s.len, value.s.data);
+    lcview_set_tip(&t->view, s);
+    (void)t;
 }
 
-void lctui_draw(LcTui *t, FILE *out)
+static void lctui_close_fd(int *fd)
 {
-    LcAgent *ag = t->ag;
-    int i = 0;
-
-    fprintf(out, "\033[2J\033[H");
-    fprintf(out, "longcode  自主编程控制台\n");
-    fprintf(out, "────────────────────────────────────────\n");
-    lctui_line(out, SS("任务"), t->task);
-    lctui_line(out, SS("模型"),
-               (Str){ (char[:]){ t->cfg->model.s.data,
-                                 t->cfg->model.s.len } });
-    lctui_line(out, SS("供应商"), t->cfg->provider);
-    lctui_line(out, SS("计划"),
-               ag->st->plan.s.len > 0 ? ag->st->plan
-                                      : SS("（还没写）"));
-    lctui_line(out, SS("证据"),
-               lcv_ready(ag->v) ? SS("齐全") : SS("缺验收证据"));
-    fprintf(out, "  确认 %s\n",
-            ag->confirmed ? "已确认，可以开工" : "待确认（按 y）");
-    fprintf(out, "  待办 %d 条：\n", ag->st->ntodos);
-    for (i = 0; i < ag->st->ntodos; i++) {
-        Str st = lcst_status_name(ag->st->todos[i].status);
-
-        fprintf(out, "    [%c] %.*s\n",
-                st.eq(SS("done")) ? 'x' : (st.eq(SS("doing")) ? '>' : ' '),
-                ag->st->todos[i].text.s.len, ag->st->todos[i].text.s.data);
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
     }
-    fprintf(out, "  worker %d 个，会话事件 %d 条\n",
-            ag->mon->n, ag->sess->seq);
-    if (ag->st->answer.s.len > 0)
-        lctui_line(out, SS("回答"), ag->st->answer);
-    lctui_tail(t);
-    if (t->last_event.s.len > 0)
-        lctui_line(out, SS("事件"), t->last_event);
-    fprintf(out, "  agent %s\n",
-            t->child_pid > 0 ? "后台运行中" : "空闲");
-    if (t->last.s.len > 0)
-        lctui_line(out, SS("最近"), t->last);
-    fprintf(out, "────────────────────────────────────────\n");
-    fprintf(out, "  y 确认计划   r 跑一轮   q 退出\n");
 }
 
-/* 子进程里跑完整 agent；父进程只等 pipe，不阻塞渲染/按键。 */
+static Str lctui_rc_text(int rc)
+{
+    if (rc == 0)
+        return SS("已完成");
+    if (rc == 1)
+        return SS("步数用尽");
+    if (rc == 2)
+        return SS("内部错误");
+    if (rc == 3)
+        return SS("计划待确认");
+    if (rc == 4)
+        return SS("等你回答");
+    if (rc == 5)
+        return SS("已取消");
+    return SS("异常退出");
+}
+
+/* ==== 画面 ==== */
+
+/* 子进程提问/回答时把草稿收起来，问完再放回去。 */
+static void lctui_sync_ask(LcTui *t, int asking)
+{
+    if (asking && !t->was_asked) {
+        t->saved_len = t->edit.len;
+        if (t->saved_len > 0)
+            memcpy(t->saved, t->edit.buf, (size_t)t->saved_len);
+        lced_clear(&t->edit);
+    } else if (!asking && t->was_asked) {
+        lced_clear(&t->edit);
+        if (t->saved_len > 0)
+            (void)lced_insert_str(
+                &t->edit,
+                (Str){ (char[:]){ t->saved, t->saved_len } });
+        t->saved_len = 0;
+    }
+    t->was_asked = asking;
+    t->asked = asking;
+}
+
+static void lctui_pump(LcTui *t)
+{
+    Str in = { 0 };
+    int asking = 0;
+    int row = 0;
+    int col = 0;
+    char seq[64] = { 0 };
+
+    if (t->ag && t->ag->sess)
+        (void)lctm_load_state(&t->model, t->ag->sess->state_path);
+    asking = t->model.snap.valid && t->model.snap.ask[0] != 0;
+    t->view.running = t->running;
+    lctui_sync_ask(t, asking);
+    in = lctui_input(t);
+    lcview_render(&t->view, &t->model, in, t->edit.cur, asking);
+    if (!t->term.active)
+        return;
+    t->view.f.out_fd = t->term.out_fd;
+    (void)lcfr_flush(&t->view.f);
+    row = lcview_input_row(&t->view) + 1;
+    col = lcview_input_col(in, t->edit.cur);
+    if (col < 1)
+        col = 1;
+    if (col > t->term.cols)
+        col = t->term.cols;
+    snprintf(seq, sizeof seq, "\x1b[%d;%dH\x1b[?25h", row, col);
+    (void)lcterm_write(&t->term, seq, (int)strlen(seq));
+}
+
+static void lctui_resize(LcTui *t)
+{
+    if (lcterm_resize(&t->term)) {
+        lcfr_set_size(&t->view.f, t->term.rows, t->term.cols);
+        t->view.f.force = 1;
+    }
+}
+
+/* ==== 子进程 / 管道 ==== */
+
+static void lctui_run_cleanup(LcTui *t)
+{
+    lctui_close_fd(&t->ctl_w);
+    lctui_close_fd(&t->ans_w);
+    lctui_close_fd(&t->done_fd);
+    t->running = 0;
+    t->child_pid = 0;
+}
+
+/* 父进程退出/取消：先礼后兵。 */
+static void lctui_stop_child(LcTui *t)
+{
+    if (t->child_pid <= 0) {
+        lctui_run_cleanup(t);
+        return;
+    }
+    if (t->ctl_w >= 0)
+        (void)write(t->ctl_w, "q", 1);
+    (void)kill(t->child_pid, SIGTERM);
+    (void)waitpid(t->child_pid, 0, 0);
+    lctui_run_cleanup(t);
+}
+
 static int lctui_spawn(LcTui *t)
 {
-    int pfd[2] = { -1, -1 };
+    int ctl[2] = { -1, -1 };
+    int ans[2] = { -1, -1 };
+    int done[2] = { -1, -1 };
+    int devnull = -1;
     int pid = 0;
-    int rc = 1;
+    int rc = 0;
 
-    if (pipe(pfd) != 0)
+    if (t->running)
         return -1;
-    if (t->ag->sess != 0 && t->ag->sess->f != 0)
+    if (pipe(ctl) != 0 || pipe(ans) != 0 || pipe(done) != 0)
+        goto fail;
+    if (t->ag->sess && t->ag->sess->f)
         fflush(t->ag->sess->f);
+    fflush(stdout);
+    fflush(stderr);
     pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
+    if (pid < 0)
+        goto fail;
     if (pid == 0) {
-        close(pfd[0]);
-        t->ag->interactive = 0;
+        lctui_close_fd(&ctl[1]);
+        lctui_close_fd(&ans[1]);
+        lctui_close_fd(&done[0]);
+        lctui_close_fd(&t->tick_fd);
+        if (dup2(ans[0], 0) < 0)
+            _exit(2);
+        lctui_close_fd(&ans[0]);
+        devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, 1);
+            (void)dup2(devnull, 2);
+            close(devnull);
+        }
+        t->ag->ctl_fd = ctl[0];
+        t->ag->interactive = 1;
+        t->ag->quit = 0;
+        t->ag->confirmed = t->confirmed ? 1 : 0;
         lcagent_run(t->ag) catch e {
-            (void)e;
-            rc = 1;
+            rc = e.id;
             goto child_done;
         };
         rc = 0;
 child_done:
-        (void)write(pfd[1], "x", 1);
-        close(pfd[1]);
+        (void)write(done[1], "x", 1);
+        close(done[1]);
+        close(ctl[0]);
         _exit(rc);
     }
-    close(pfd[1]);
+    lctui_close_fd(&ctl[0]);
+    lctui_close_fd(&ans[0]);
+    lctui_close_fd(&done[1]);
+    t->ctl_w = ctl[1];
+    t->ans_w = ans[1];
+    t->done_fd = done[0];
     t->child_pid = pid;
-    t->watch_fd = pfd[0];
+    t->running = 1;
     return 0;
+fail:
+    lctui_close_fd(&ctl[0]);
+    lctui_close_fd(&ctl[1]);
+    lctui_close_fd(&ans[0]);
+    lctui_close_fd(&ans[1]);
+    lctui_close_fd(&done[0]);
+    lctui_close_fd(&done[1]);
+    return -1;
 }
 
-async int lctui_watch(void *vp)
+async int lctui_done_watch(void *vp)
 {
     LcTui *t = (LcTui *)vp;
     char c = 0;
     int status = 0;
-    int r = 0;
+    int rc = -1;
+    int pid = 0;
+    char msg[LCTUI_MSG] = { 0 };
 
-    if (t->watch_fd < 0 || t->child_pid <= 0)
+    if (!t || t->done_fd < 0 || t->child_pid <= 0)
         return 0;
-    if (await c6_io(t->watch_fd, C6_CO_EV_READ) <= 0) {
-        close(t->watch_fd);
-        t->watch_fd = -1;
+    if (await c6_io(t->done_fd, C6_CO_EV_READ) <= 0)
         return 0;
+    (void)read(t->done_fd, &c, 1);
+    lctui_close_fd(&t->done_fd);
+    pid = t->child_pid;
+    if (pid > 0 && waitpid(pid, &status, 0) == pid)
+        rc = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1;
+    lctui_run_cleanup(t);
+    t->view.done = rc == 0;
+    {
+        Str r = rc < 0 ? SS("异常退出") : lctui_rc_text(rc);
+
+        snprintf(msg, sizeof msg, "agent %.*s", r.s.len, r.s.data);
     }
-    (void)read(t->watch_fd, &c, 1);
-    close(t->watch_fd);
-    t->watch_fd = -1;
-    r = waitpid(t->child_pid, &status, 0);
-    if (r == t->child_pid) {
-        if (status == 0)
-            t->last = SS("后台 agent 完成");
-        else {
-            snprintf(t->msg, sizeof t->msg, "后台 agent 退出 status=%d",
-                     status);
-            t->last = str(t->msg);
+    lctui_tip(t, str(msg));
+    lctui_pump(t);
+    return 0;
+}
+
+static void lctui_start(LcTui *t, Str goal)
+{
+    Str g = goal;
+    int seq = 0;
+
+    if (t->running) {
+        lctui_tip(t, SS("agent 还在跑"));
+        return;
+    }
+    if (!t->confirmed) {
+        lctui_tip(t, SS("先按 y 确认计划"));
+        return;
+    }
+    if (g.s.len <= 0 && t->model.snap.valid)
+        g = str(t->model.snap.goal);
+    if (g.s.len <= 0 && t->ag && t->ag->st)
+        g = t->ag->st->goal;
+    if (g.s.len <= 0) {
+        lctui_tip(t, SS("先说说要做什么"));
+        return;
+    }
+    if (t->ag && t->ag->st) {
+        lcst_set_goal(t->ag->st, g) catch e {
+            (void)e;
+            lctui_tip(t, SS("记不住目标"));
+            return;
+        };
+    }
+    if (t->ag && t->ag->sess && t->ag->sess->f) {
+        lcsess_event(t->ag->sess, SS("task"), g) catch e {
+            (void)e;
+            goto logged;
+        };
+logged:
+        seq = t->ag->sess->seq - 1;
+        lctm_add(&t->model, LCTM_USER, seq, g);
+    }
+    lced_clear(&t->edit);
+    t->view.done = 0;
+    if (lctui_spawn(t) != 0) {
+        lctui_tip(t, SS("起后台 agent 失败"));
+        return;
+    }
+    co lctui_done_watch(t);
+    lctui_tip(t, SS("agent 已启动"));
+}
+
+static void lctui_answer(LcTui *t)
+{
+    Str in = lctui_input(t);
+    int n = 0;
+
+    if (!t->running || t->ans_w < 0) {
+        lctui_tip(t, SS("没有在跑，回答没处送"));
+        return;
+    }
+    if (in.s.len <= 0)
+        return;
+    n = (int)write(t->ans_w, in.s.data, (size_t)in.s.len);
+    if (n == in.s.len)
+        n = (int)write(t->ans_w, "\n", 1);
+    else
+        n = -1;
+    if (n != 1) {
+        lctui_tip(t, SS("回答没送出去"));
+        return;
+    }
+    lced_clear(&t->edit);
+    lctui_tip(t, SS("回答已发送"));
+}
+
+/* ==== 按键 ==== */
+
+static void lctui_scroll(LcTui *t, int delta)
+{
+    t->view.scroll += delta;
+    if (t->view.scroll < 0)
+        t->view.scroll = 0;
+}
+
+static void lctui_key(LcTui *t, LcKey *k)
+{
+    int empty = t->edit.len == 0;
+    int asked = t->asked;
+
+    if (k->kind == LCK_CTRL_C || k->kind == LCK_CTRL_D) {
+        t->quit = 1;
+        return;
+    }
+    if (k->kind == LCK_CTRL_L) {
+        t->view.f.force = 1;
+        return;
+    }
+    if (k->kind == LCK_ESC) {
+        if (t->view.panel == 3)
+            t->view.panel = 0;
+        else
+            lced_clear(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_TAB) {
+        t->view.panel = (t->view.panel + 1) % 3;
+        return;
+    }
+    if (k->kind == LCK_STAB) {
+        t->view.panel = (t->view.panel + 2) % 3;
+        return;
+    }
+    if (k->kind == LCK_UP) {
+        lctui_scroll(t, 1);
+        return;
+    }
+    if (k->kind == LCK_DOWN) {
+        lctui_scroll(t, -1);
+        return;
+    }
+    if (k->kind == LCK_PGUP) {
+        lctui_scroll(t, lcview_body_rows(&t->view));
+        return;
+    }
+    if (k->kind == LCK_PGDN) {
+        lctui_scroll(t, -lcview_body_rows(&t->view));
+        return;
+    }
+    if (k->kind == LCK_MOUSE_UP) {
+        lctui_scroll(t, 3);
+        return;
+    }
+    if (k->kind == LCK_MOUSE_DOWN) {
+        lctui_scroll(t, -3);
+        return;
+    }
+    if (k->kind == LCK_LEFT) {
+        lced_left(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_RIGHT) {
+        lced_right(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_HOME) {
+        lced_home(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_END) {
+        lced_end(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_BACKSPACE) {
+        (void)lced_backspace(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_DELETE) {
+        (void)lced_delete(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_CTRL_U) {
+        (void)lced_clear_line(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_CTRL_K) {
+        (void)lced_kill_end(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_CTRL_W) {
+        (void)lced_word_erase(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_CTRL_P) {
+        (void)lced_hist_prev(&t->edit);
+        return;
+    }
+    if (k->kind == LCK_ENTER || k->kind == LCK_NEWLINE) {
+        if (asked)
+            lctui_answer(t);
+        else if (!empty)
+            lctui_start(t, lctui_input(t));
+        else
+            lctui_start(t, SS(""));
+        return;
+    }
+    if (k->kind != LCK_CHAR)
+        return;
+    if (asked) {
+        (void)lced_insert(&t->edit, k->cp);
+        return;
+    }
+    if (empty) {
+        if (k->cp == 'q') {
+            t->quit = 1;
+            return;
+        }
+        if (k->cp == 'y') {
+            t->confirmed = 1;
+            if (t->ag)
+                t->ag->confirmed = 1;
+            if (t->running && t->ctl_w >= 0)
+                (void)write(t->ctl_w, "y", 1);
+            lctui_tip(t, SS("已确认计划"));
+            return;
+        }
+        if (k->cp == 'r') {
+            lctui_start(t, SS(""));
+            return;
+        }
+        if (k->cp == '?') {
+            t->view.panel = t->view.panel == 3 ? 0 : 3;
+            return;
+        }
+        if (k->cp == 'p') {
+            t->view.panel = 1;
+            return;
+        }
+        if (k->cp == 'w') {
+            t->view.panel = 2;
+            return;
         }
     }
-    t->child_pid = 0;
-    lctui_draw(t, stdout);
+    (void)lced_insert(&t->edit, k->cp);
+}
+
+/* ==== 异步任务 ==== */
+
+static void lctui_busy(LcTui *t)
+{
+    LcKey k = { 0 };
+
+    while (lck_next(&t->keys, &k))
+        lctui_key(t, &k);
+    lctui_resize(t);
+    lctui_pump(t);
+}
+
+async int lctui_tick_loop(void *vp)
+{
+    LcTui *t = (LcTui *)vp;
+    char buf[64] = { 0 };
+
+    if (!t || t->tick_fd < 0)
+        return 0;
+    while (!t->quit) {
+        if (await c6_io(t->tick_fd, C6_CO_EV_READ) <= 0)
+            break;
+        (void)read(t->tick_fd, buf, sizeof buf);
+        (void)lck_tick(&t->keys);
+        lctui_busy(t);
+    }
+    return 0;
+}
+
+async int lctui_input_loop(void *vp)
+{
+    LcTui *t = (LcTui *)vp;
+    char buf[LCTUI_BUF] = { 0 };
+
+    while (!t->quit) {
+        LcKey k = { 0 };
+        int n = 0;
+
+        n = (int)await c6_io(t->in_fd, C6_CO_EV_READ);
+        if (n <= 0)
+            break;
+        n = (int)read(t->in_fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        (void)lck_feed(&t->keys, buf, n);
+        while (lck_next(&t->keys, &k))
+            lctui_key(t, &k);
+        lctui_resize(t);
+        lctui_pump(t);
+    }
+    return 0;
+}
+
+
+/* ==== 启停 ==== */
+
+static int lctui_ticker_start(LcTui *t)
+{
+    int p[2] = { -1, -1 };
+    int pid = 0;
+
+    if (pipe(p) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        lctui_close_fd(&p[0]);
+        lctui_close_fd(&p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        struct timespec ts = { 0, LCTUI_TICK_MS * 1000000L };
+
+        lctui_close_fd(&p[0]);
+        for (;;) {
+            (void)nanosleep(&ts, 0);
+            if (write(p[1], "t", 1) != 1)
+                _exit(0);
+        }
+    }
+    lctui_close_fd(&p[1]);
+    t->tick_fd = p[0];
+    t->ticker_pid = pid;
+    return 0;
+}
+
+static void lctui_stop_ticker(LcTui *t)
+{
+    lctui_close_fd(&t->tick_fd);
+    if (t->ticker_pid > 0) {
+        (void)kill(t->ticker_pid, SIGTERM);
+        (void)waitpid(t->ticker_pid, 0, 0);
+        t->ticker_pid = 0;
+    }
+}
+
+static void lctui_shutdown(LcTui *t)
+{
+    lctui_stop_child(t);
+    lctui_stop_ticker(t);
+    lcterm_leave(&t->term);
+}
+
+static int lctui_setup(LcTui *t)
+{
+    Str ws = { 0 };
+    Str prov = { 0 };
+    Str model = { 0 };
+
+    lcterm_enter(&t->term, t->in_fd, t->out_fd) catch e {
+        (void)e;
+        return 0;
+    };
+    ws = t->cfg->workspace;
+    prov = t->cfg->provider.s.len > 0 ? t->cfg->provider
+                                      : t->cfg->provider_kind;
+    model = t->cfg->model;
+    lcview_init(&t->view, ws, prov, model);
+    lcfr_set_size(&t->view.f, t->term.rows, t->term.cols);
+    t->view.f.out_fd = t->term.out_fd;
+    t->view.f.force = 1;
+    lctm_init(&t->model);
+    lck_init(&t->keys);
+    lced_init(&t->edit);
+    (void)lcterm_title(&t->term, SS("longcode · 任务控制台"));
+    if (t->ag != 0)
+        t->confirmed = t->ag->confirmed;
+    (void)lctui_ticker_start(t);
+    return 1;
+}
+
+static int lctui_line_mode(LcTui *t)
+{
+    int rc = 0;
+
+    printf("longcode: 终端不可用，退回行模式\n");
     fflush(stdout);
+    if (t->ag != 0) {
+        t->ag->interactive = 1;
+        t->ag->ctl_fd = 0;
+    }
+    rc = lcagent_run(t->ag) catch e {
+        printf("longcode: %s\n", e.msg);
+        return 1;
+    };
+    {
+        Str r = lctui_rc_text(rc);
+
+        printf("longcode: %.*s\n", r.s.len, r.s.data);
+    }
     return 0;
 }
 
 async int lctui_loop(void *vp)
 {
     LcTui *t = (LcTui *)vp;
-    char c = 0;
 
-    while (!t->quit) {
-        lctui_draw(t, stdout);
-        fflush(stdout);
-        if (await c6_io(0, C6_CO_EV_READ) <= 0)
-            break;
-        if (read(0, &c, 1) != 1)
-            break;
-        if (c == 'q' || c == 'Q') {
-            if (t->child_pid > 0) {
-                (void)kill(t->child_pid, SIGTERM);
-                (void)waitpid(t->child_pid, 0, 0);
-                if (t->watch_fd >= 0)
-                    close(t->watch_fd);
-                t->watch_fd = -1;
-                t->child_pid = 0;
-            }
-            t->quit = 1;
-            break;
-        }
-        if (c == 'y' || c == 'Y') {
-            t->ag->confirmed = 1;
-            t->last = SS("已确认计划");
-            continue;
-        }
-        if (c == 'r' || c == 'R') {
-            if (!t->ag->confirmed) {
-                t->last = SS("先按 y 确认计划");
-                continue;
-            }
-            if (t->child_pid > 0) {
-                t->last = SS("后台 agent 还在跑");
-                continue;
-            }
-            if (lctui_spawn(t) != 0) {
-                t->last = SS("起后台 agent 失败");
-                continue;
-            }
-            co lctui_watch(t);
-            t->last = SS("后台 agent 已启动");
-        }
-drawn:
-        ;
+    if (!t || !t->ag || !t->cfg)
+        return 0;
+    if (!lctui_setup(t)) {
+        (void)lctui_line_mode(t);
+        return 0;
     }
+    if (t->confirmed && t->cfg->task.s.len > 0)
+        lctui_start(t, t->cfg->task);
+    co lctui_tick_loop(t);
+    co lctui_input_loop(t);
     return 0;
 }
 
-test "面板包含任务与证据状态" {
-    LcRegistry reg = { 0 };
-    LcState st = { 0 };
-    LcVerify v = { 0 };
-    LcMonitor mon = { 0 };
-    LcLlm llm = { 0 };
-    LcSession sess = { 0 };
-    LcAgent ag = { 0 };
-    LcTui t = { 0 };
-    LcConfig c = lcfg_literal();
-    char buf[1024] = { 0 };
-    char path[128] = { 0 };
-    FILE *f = 0;
-    int n = 0;
+/* 收尾放在 loop 外面：co_run 结束后再退出备用屏，避免和 tick 竞争。 */
+void lctui_finish(LcTui *t)
+{
+    if (t)
+        lctui_shutdown(t);
+}
 
-    lcst_init(&st);
-    lcv_init(&v);
-    lcmon_init(&mon);
-    lcllm_init(&llm, &c);
-    ag.reg = &reg;
-    ag.st = &st;
-    ag.v = &v;
-    ag.mon = &mon;
-    ag.llm = &llm;
-    ag.sess = &sess;
-    t.ag = &ag;
-    t.cfg = &c;
-    t.task = SS("写个证明");
-    snprintf(path, sizeof path, "/tmp/lctui-%d.txt", (int)getpid());
-    f = fopen(path, "w+b");
-    if (f == 0)
-        return err(1, "开临时文件失败");
-    lctui_draw(&t, f);
-    fseek(f, 0, SEEK_SET);
-    n = (int)fread(buf, 1, sizeof buf - 1, f);
-    fclose(f);
-    (void)remove(path);
-    if (n <= 0)
-        return err(2, "面板没输出");
-    if (!str(buf).contains(SS("自主编程控制台")))
-        return err(3, "面板缺标题");
-    if (!str(buf).contains(SS("写个证明")))
-        return err(4, "面板缺任务");
+/* ==== 测试 ==== */
+
+test "退出码 → 提示文案" {
+    if (!lctui_rc_text(0).eq(SS("已完成")))
+        return err(1, "0 的文案不对");
+    if (!lctui_rc_text(5).eq(SS("已取消")))
+        return err(2, "5 的文案不对");
+    if (!lctui_rc_text(99).eq(SS("异常退出")))
+        return err(3, "未知码的文案不对");
+}
+
+test "按键分派：? 帮助、tab 面板、输入、q 退出" {
+    static LcTui t;
+    LcKey k = { 0 };
+
+    memset(&t, 0, sizeof t);
+    lctm_init(&t.model);
+    lcview_init(&t.view, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&t.view.f, -1, 24, 80, 0);
+    lck_init(&t.keys);
+    lced_init(&t.edit);
+    t.ctl_w = -1;
+    t.ans_w = -1;
+    t.done_fd = -1;
+    t.tick_fd = -1;
+    k.kind = LCK_CHAR;
+    k.cp = '?';
+    lctui_key(&t, &k);
+    if (t.view.panel != 3)
+        return err(1, "? 没打开帮助");
+    k.kind = LCK_TAB;
+    lctui_key(&t, &k);
+    if (t.view.panel != 1)
+        return err(2, "tab 没切到待办");
+    k.kind = LCK_CHAR;
+    k.cp = 'a';
+    lctui_key(&t, &k);
+    if (t.edit.len != 1 || t.edit.buf[0] != 'a')
+        return err(3, "字符没进输入框");
+    k.kind = LCK_CTRL_C;
+    lctui_key(&t, &k);
+    if (!t.quit)
+        return err(4, "ctrl-c 没退出");
+}
+
+test "q 只在输入框为空时退出" {
+    static LcTui t;
+    LcKey k = { 0 };
+
+    memset(&t, 0, sizeof t);
+    lctm_init(&t.model);
+    lcview_init(&t.view, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&t.view.f, -1, 24, 80, 0);
+    lced_init(&t.edit);
+    k.kind = LCK_CHAR;
+    k.cp = 'q';
+    lctui_key(&t, &k);
+    if (!t.quit)
+        return err(1, "空输入时 q 应当退出");
+    t.quit = 0;
+    k.cp = 'x';
+    lctui_key(&t, &k);
+    k.cp = 'q';
+    lctui_key(&t, &k);
+    if (t.quit)
+        return err(2, "输入框非空时 q 只是普通字符");
+    if (t.edit.len != 2)
+        return err(3, "q 应当插进输入框");
 }

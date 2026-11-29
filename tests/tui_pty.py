@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""TUI 端到端：在伪终端里驱动 build/longcode，验证画面/按键/状态快照。
+
+只依赖 Python 3 标准库。构建走 `make build`（脚本不自己编）：
+    make build && python3 tests/tui_pty.py
+或：
+    make test-e2e
+
+检查项：
+  1. 备用屏进入/退出序列都在；
+  2. 画面上有标题、输入行、快捷键行；
+  3. `?` 打开帮助浮层、再按 `?` 收回；
+  4. agent 跑完（mock），脚注出现「已完成」；
+  5. `.longcode/state.json` 里有 goal/evidence/待办/事件；
+  6. 会话日志至少有 task + 工具 + done；
+  7. `q` 正常退出（退出码 0）；
+  8. 非 TTY 时退回行模式也能跑完。
+"""
+
+import json
+import os
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import fcntl
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "build", "longcode")
+TASK = "写个证明"
+ANSI_CSI = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_OSC = re.compile(rb"\x1b\][^\x07]*\x07")
+
+
+def plain(data):
+    data = ANSI_OSC.sub(b"", data)
+    data = ANSI_CSI.sub(b"", data)
+    return data.decode("utf-8", "replace")
+
+
+def read_for(master, seconds):
+    out = b""
+    end = time.time() + seconds
+    while time.time() < end:
+        left = max(0.0, end - time.time())
+        ready, _, _ = select.select([master], [], [], min(0.1, left))
+        if not ready:
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    return out
+
+
+def run_pty(args, keys, rows=12, cols=40, wait_done=8.0):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                struct.pack("HHHH", rows, cols, 0, 0))
+    work = tempfile.mkdtemp(prefix="lc-tui-")
+    env = dict(os.environ, NO_COLOR="1", TERM="xterm-256color")
+    proc = subprocess.Popen([BIN] + args, cwd=work, env=env,
+                            stdin=slave, stdout=slave, stderr=slave,
+                            close_fds=True)
+    os.close(slave)
+    buf = b""
+    for delay, data in keys:
+        buf += read_for(master, delay)
+        if data:
+            os.write(master, data)
+    deadline = time.time() + wait_done
+    while time.time() < deadline:
+        buf += read_for(master, 0.2)
+        if "已完成" in plain(buf):
+            break
+    os.write(master, b"q")
+    buf += read_for(master, 0.5)
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    os.close(master)
+    return work, buf, rc
+
+
+def load_state(work):
+    path = os.path.join(work, ".longcode", "state.json")
+    with open(path, "rb") as f:
+        return json.load(f), path
+
+
+def main():
+    if not os.path.isfile(BIN):
+        print("缺少", BIN, "（先 make build）", file=sys.stderr)
+        return 2
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append(ok)
+        print(("PASS: " if ok else "FAIL: ") + name
+              + ("" if ok else " " + detail))
+
+    work, buf, rc = run_pty(
+        ["--yes", TASK],
+        keys=[(0.6, b"?"), (0.6, b"?"), (0.6, None)],
+    )
+    text = plain(buf)
+    check("备用屏进入与退出", b"\x1b[?1049h" in buf and b"\x1b[?1049l" in buf)
+    check("标题与输入行", "任务控制台" in text and "❯" in text, text[-300:])
+    check("快捷键行", "tab 面板" in text and "y 确认" in text)
+    check("帮助浮层打开又收回", "ctrl-l" in text and "确认计划" in text)
+    check("agent 跑完", "已完成" in text, text[-300:])
+    check("退出码为 0", rc == 0, "rc=%d" % rc)
+
+    state, _ = load_state(work)
+    check("快照 goal", state.get("goal") == TASK, repr(state.get("goal")))
+    check("快照证据", state.get("evidence") == 1)
+    check("快照待办", len(state.get("todos", [])) >= 2)
+    check("快照事件", len(state.get("events", [])) >= 5)
+    kinds = [e.get("kind") for e in state.get("events", [])]
+    check("事件含 task/tool/done",
+          "task" in kinds and any(k not in ("task", "ask", "answer",
+                                            "blocked", "confirmed")
+                                  for k in kinds)
+          and "done" in kinds, repr(kinds))
+    sess = os.path.join(work, ".longcode", "session.jsonl")
+    with open(sess, "rb") as f:
+        lines = [ln for ln in f.read().splitlines() if ln.strip()]
+    check("会话日志行数", len(lines) >= 6, str(len(lines)))
+
+    # 非 TTY：setup 失败后应退回行模式并跑完。
+    ttyless = tempfile.mkdtemp(prefix="lc-line-")
+    proc = subprocess.run([BIN, "--yes", TASK], cwd=ttyless,
+                          input=b"", stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=60)
+    out = proc.stdout.decode("utf-8", "replace")
+    check("非 TTY 退回行模式", proc.returncode == 0 and "退回行模式" in out,
+          "rc=%d out=%r" % (proc.returncode, out[-300:]))
+    check("行模式也写状态快照",
+          os.path.isfile(os.path.join(ttyless, ".longcode", "state.json")))
+
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.rmtree(ttyless, ignore_errors=True)
+    bad = checks.count(False)
+    print("%d check(s), %d failure(s)" % (len(checks), bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
