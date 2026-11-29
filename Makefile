@@ -18,8 +18,15 @@ all: build
 build:
 	$(C6C) build
 
+# c6c 的项目级 test 只收 512 个 test 块（TEST_NAMES[512]），导入的 std
+# 测试一多，排在后面的工具测试就被静默丢掉。所以项目级跑一遍之后，再对
+# 每个工具模块单独 -test 一遍；单独编译时远不到上限。
 test:
 	$(C6C) test
+	@for f in src/lc/tools/*.c6; do \
+		echo "== test $$f"; \
+		$(C6C) -I $(C6_ROOT) -I src -test $$f || exit 1; \
+	done
 
 check:
 	$(C6C) check

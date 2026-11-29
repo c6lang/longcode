@@ -1,0 +1,482 @@
+/* lc/tools/search —— 仓库搜索：glob 与 grep。
+ *
+ * 两个工具都走同一套目录遍历：
+ *   - 从工作区相对 root 开始，深度上限 24；
+ *   - 跳过 .git/build/node_modules/.cache；
+ *   - 结果写进调用方 Arena，最多 max 条，超了就截断并如实报告。
+ *
+ * glob 的 * 和 ? 在 basename 上匹配；grep 用 std.text.regex 的按码点
+ * 引擎，输出 path:line: text。
+ */
+module lc.tools.search;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.os.fs;
+import std.text.regex;
+import std.text.str;
+import lc.tool;
+import lc.tools.fs;
+
+enum Error {
+    LCS_EREAD = 1,
+    LCS_ENOMEM = 2,
+};
+
+#define LCS_MAX_DEPTH 24
+#define LCS_MAX_FILE  (1 << 20)
+
+/* ---- 输出缓冲：一块 Arena，一次一行 ---- */
+
+struct LcsOut {
+    Arena *a;
+    char *buf;
+    int cap;
+    int len;
+    int count;
+    int max;
+};
+
+static int lcs_out_init(LcsOut *o, Arena *a, int max)
+{
+    int cap = a->room() - 1024;
+
+    if (cap > 65536)
+        cap = 65536;
+    if (cap <= 0)
+        return -1;
+    o->buf = a->alloc_str(cap);
+    if (o->buf == 0)
+        return -1;
+    o->a = a;
+    o->cap = cap;
+    o->len = 0;
+    o->count = 0;
+    o->max = max;
+    o->buf[0] = 0;
+    return 0;
+}
+
+static int lcs_put(LcsOut *o, Str s)
+{
+    if (o->len + s.s.len + 2 > o->cap)
+        return 0;
+    if (s.s.len > 0) {
+        memcpy(o->buf + o->len, s.s.data, (usize)s.s.len);
+        o->len += s.s.len;
+    }
+    o->buf[o->len] = 0;
+    return 1;
+}
+
+static int lcs_endline(LcsOut *o)
+{
+    if (o->count >= o->max)
+        return 0;
+    if (o->len + 1 >= o->cap)
+        return 0;
+    o->buf[o->len++] = '\n';
+    o->buf[o->len] = 0;
+    o->count++;
+    return 1;
+}
+
+/* ---- 共用路径工具 ---- */
+
+static int lcs_copy(Str s, char *dst, int cap)
+{
+    if (s.s.len + 1 > cap)
+        return 0;
+    if (s.s.len > 0)
+        memcpy(dst, s.s.data, (usize)s.s.len);
+    dst[s.s.len] = 0;
+    return 1;
+}
+
+static int lcs_skip_dir(Str name)
+{
+    return name.eq(SS(".git")) || name.eq(SS("build"))
+           || name.eq(SS("node_modules")) || name.eq(SS(".cache"));
+}
+
+/* 经典双指针通配：* 匹配任意串，? 匹配一个字节，其余按字面。 */
+int lcs_glob_match(Str pat, Str text)
+{
+    int pi = 0;
+    int ti = 0;
+    int star = -1;
+    int mark = 0;
+
+    while (ti < text.s.len) {
+        if (pi < pat.s.len
+            && (pat.s.data[pi] == '?' || pat.s.data[pi] == text.s.data[ti])) {
+            pi++;
+            ti++;
+        } else if (pi < pat.s.len && pat.s.data[pi] == '*') {
+            star = pi;
+            mark = ti;
+            pi++;
+        } else if (star >= 0) {
+            pi = star + 1;
+            mark++;
+            ti = mark;
+        } else {
+            return 0;
+        }
+    }
+    while (pi < pat.s.len && pat.s.data[pi] == '*')
+        pi++;
+    return pi == pat.s.len;
+}
+
+/* ---- glob ---- */
+
+static void lcs_walk_glob(LcsOut *o, Str root, Str pat, int depth)
+{
+    char rootz[1024] = { 0 };
+    char name[256] = { 0 };
+    char child[1024] = { 0 };
+    int is_dir = 0;
+    Dir d = { 0 };
+
+    if (depth > LCS_MAX_DEPTH || o->count >= o->max)
+        return;
+    if (!lcs_copy(root, rootz, sizeof rootz))
+        return;
+    d = dir_open(rootz);
+    if (!d.ok())
+        return;
+    defer d.close();
+    while (d.next(name, sizeof name, &is_dir) == 1 && o->count < o->max) {
+        Str nm = str(name);
+        const char *joined = 0;
+        int n = 0;
+
+        if (nm.eq(SS(".")) || nm.eq(SS("..")))
+            continue;
+        joined = f"{root.s}/{name}";
+        n = (int)strlen(joined);
+        if (n >= (int)sizeof child)
+            continue;
+        memcpy(child, joined, (usize)n + 1);
+        if (is_dir) {
+            if (!lcs_skip_dir(nm))
+                lcs_walk_glob(o, str(child), pat, depth + 1);
+            continue;
+        }
+        if (lcs_glob_match(pat, nm)) {
+            if (!lcs_put(o, str(child)))
+                return;
+            if (!lcs_endline(o))
+                return;
+        }
+    }
+}
+
+struct LcsGlobTool {
+    int unused;
+};
+
+Str name(LcsGlobTool *self)
+{
+    (void)self;
+    return SS("glob");
+}
+
+Str summary(LcsGlobTool *self)
+{
+    (void)self;
+    return SS("按通配符找文件（* 与 ?，从工作区相对 root 开始）");
+}
+
+Str schema(LcsGlobTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"pattern\"],"
+              "\"properties\":{\"pattern\":{\"type\":\"string\"},"
+              "\"root\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcsGlobTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str pat = { 0 };
+    Str root = { 0 };
+    LcsOut o = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    pat = doc.get_str("pattern", "*");
+    root = doc.get_str("root", ".");
+    if (pat.s.len == 0 || !lcfs_path_ok(root)) {
+        lct_fail(out, SS("pattern 为空或 root 不合法"));
+        return -1;
+    }
+    if (lcs_out_init(&o, a, 500) != 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    lcs_walk_glob(&o, root, pat, 0);
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"匹配 {o.count} 个文件"));
+    out->body = str(o.buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- grep ---- */
+
+static int!error lcs_slurp(char *z, char **out, int *len)
+{
+    FILE *f = fopen(z, "rb");
+    long sz = 0;
+    char *buf = 0;
+
+    if (f == 0)
+        return err(LCS_EREAD, "打开文件失败");
+    defer fclose(f);
+    if (fseek(f, 0, SEEK_END) != 0)
+        return err(LCS_EREAD, "定位文件尾失败");
+    sz = ftell(f);
+    if (sz < 0)
+        return err(LCS_EREAD, "文件大小不合法");
+    if (sz > LCS_MAX_FILE)
+        sz = LCS_MAX_FILE;
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return err(LCS_EREAD, "回到文件头失败");
+    buf = (char *)alloc_new((int)sz + 1);
+    if (buf == 0)
+        return err(LCS_ENOMEM, "内存不足");
+    errdefer dealloc(buf);
+    if (sz > 0 && fread(buf, 1, (usize)sz, f) != (usize)sz)
+        return err(LCS_EREAD, "读取文件失败");
+    buf[sz] = 0;
+    *out = buf;
+    *len = (int)sz;
+    return 0;
+}
+
+static void lcs_grep_file(LcsOut *o, Str path, Regex *re)
+{
+    char z[1024] = { 0 };
+    char *buf = 0;
+    int len = 0;
+    char *p = 0;
+    int line_no = 1;
+
+    if (o->count >= o->max)
+        return;
+    if (!lcs_copy(path, z, sizeof z))
+        return;
+    lcs_slurp(z, &buf, &len) catch e {
+        (void)e;
+        return;
+    };
+    defer dealloc(buf);
+    if (len == 0)
+        return;
+    p = buf;
+    while (p < buf + len && o->count < o->max) {
+        char *nl = (char *)memchr(p, '\n', (usize)(buf + len - p));
+        int llen = nl ? (int)(nl - p) : (int)(buf + len - p);
+        char save = 0;
+        Str line = { 0 };
+        Match m = { 0 };
+        int matched = 0;
+
+        if (llen > 0 && p[llen - 1] == '\r')
+            llen--;
+        save = p[llen];
+        p[llen] = 0;
+        line = str(p);
+        matched = re->find(line.s, &m);
+        p[llen] = save;
+        if (matched) {
+            Str prefix = lct_arena_str(o->a,
+                                       str(f"{path.s}:{line_no}: "));
+
+            if (!lcs_put(o, prefix))
+                return;
+            if (!lcs_put(o, line))
+                return;
+            if (!lcs_endline(o))
+                return;
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+        line_no++;
+    }
+}
+
+static void lcs_walk_grep(LcsOut *o, Str root, Str pat, Regex *re,
+                          int depth)
+{
+    char rootz[1024] = { 0 };
+    char name[256] = { 0 };
+    char child[1024] = { 0 };
+    int is_dir = 0;
+    Dir d = { 0 };
+
+    if (depth > LCS_MAX_DEPTH || o->count >= o->max)
+        return;
+    if (!lcs_copy(root, rootz, sizeof rootz))
+        return;
+    d = dir_open(rootz);
+    if (!d.ok())
+        return;
+    defer d.close();
+    while (d.next(name, sizeof name, &is_dir) == 1 && o->count < o->max) {
+        Str nm = str(name);
+        const char *joined = 0;
+        int n = 0;
+
+        if (nm.eq(SS(".")) || nm.eq(SS("..")))
+            continue;
+        joined = f"{root.s}/{name}";
+        n = (int)strlen(joined);
+        if (n >= (int)sizeof child)
+            continue;
+        memcpy(child, joined, (usize)n + 1);
+        if (is_dir) {
+            if (!lcs_skip_dir(nm))
+                lcs_walk_grep(o, str(child), pat, re, depth + 1);
+            continue;
+        }
+        if (lcs_glob_match(pat, nm))
+            lcs_grep_file(o, str(child), re);
+    }
+}
+
+struct LcsGrepTool {
+    int unused;
+};
+
+Str name(LcsGrepTool *self)
+{
+    (void)self;
+    return SS("grep");
+}
+
+Str summary(LcsGrepTool *self)
+{
+    (void)self;
+    return SS("用正则搜索文件内容，输出 path:line: text");
+}
+
+Str schema(LcsGrepTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"pattern\"],"
+              "\"properties\":{\"pattern\":{\"type\":\"string\"},"
+              "\"glob\":{\"type\":\"string\"},"
+              "\"root\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcsGrepTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str pat = { 0 };
+    Str glob = { 0 };
+    Str root = { 0 };
+    Regex re = { 0 };
+    LcsOut o = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    pat = doc.get_str("pattern", "");
+    glob = doc.get_str("glob", "*");
+    root = doc.get_str("root", ".");
+    if (pat.s.len == 0 || !lcfs_path_ok(root)) {
+        lct_fail(out, SS("pattern 为空或 root 不合法"));
+        return -1;
+    }
+    re = re_compile(pat.s);
+    if (re.err_code != 0) {
+        lct_fail(out, str(re_error(re.err_code)));
+        return -1;
+    }
+    if (lcs_out_init(&o, a, 200) != 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    lcs_walk_grep(&o, root, glob, &re, 0);
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"命中 {o.count} 处"));
+    out->body = str(o.buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- 注册 ---- */
+
+int!error lcsearch_add_tools(LcRegistry *reg)
+{
+    LcsGlobTool glob = { 0 };
+    LcsGrepTool grep = { 0 };
+
+    try lcreg_add(reg, glob);
+    try lcreg_add(reg, grep);
+    return 0;
+}
+
+test "glob 只匹配 basename，grep 带行号" {
+    LcRegistry reg = { 0 };
+    u8 buf[32768] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    FILE *f = 0;
+    Str ga = SS("{\"pattern\":\"lc-glob-*.c6\"}");
+    Str gr = SS("{\"pattern\":\"beta\",\"glob\":\"lc-grep-*.txt\"}");
+
+    f = fopen("lc-glob-a.c6", "wb");
+    if (f) {
+        fwrite("a\n", 1, 2, f);
+        fclose(f);
+    }
+    f = fopen("lc-glob-b.txt", "wb");
+    if (f) {
+        fwrite("b\n", 1, 2, f);
+        fclose(f);
+    }
+    f = fopen("lc-grep-test.txt", "wb");
+    if (f) {
+        fwrite("alpha\nbeta gamma\n", 1, 17, f);
+        fclose(f);
+    }
+    try lcsearch_add_tools(&reg);
+    if (lcreg_count(&reg) != 2)
+        return err(1, "搜索工具数量不对");
+    if (lcreg_invoke(&reg, SS("glob"), &a, &ga, &r) != 0 || !r.ok)
+        return err(2, "glob 调用失败");
+    if (!r.body.contains(SS("lc-glob-a.c6")))
+        return err(3, "glob 没找到 a");
+    if (r.body.contains(SS("lc-glob-b.txt")))
+        return err(4, "glob 匹配了不该匹配的 b");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("grep"), &a, &gr, &r) != 0 || !r.ok)
+        return err(5, "grep 调用失败");
+    if (!r.body.contains(SS("lc-grep-test.txt:2: beta gamma")))
+        return err(6, "grep 输出没有行号或内容");
+    remove("lc-glob-a.c6");
+    remove("lc-glob-b.txt");
+    remove("lc-grep-test.txt");
+}

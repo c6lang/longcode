@@ -90,6 +90,40 @@ int lcreg_invoke(LcRegistry *self, Str name, Arena *a, Str *args,
     return t->invoke(a, args, out);
 }
 
+/* 把 Str 复制成 Arena 里的 NUL 结尾串；放不下返回 0。 */
+char *lct_arena_cstr(Arena *a, Str s)
+{
+    char *p = 0;
+
+    if (a == 0)
+        return 0;
+    p = a->alloc_str(s.s.len);
+    if (p == 0)
+        return 0;
+    if (s.s.len > 0)
+        memcpy(p, s.s.data, (usize)s.s.len);
+    return p;
+}
+
+Str lct_arena_str(Arena *a, Str s)
+{
+    char *p = lct_arena_cstr(a, s);
+
+    if (p == 0)
+        return SS("");
+    return str(p);
+}
+
+void lct_fail(LcToolResult *out, Str msg)
+{
+    if (out == 0)
+        return;
+    out->ok = 0;
+    out->summary = msg;
+    out->body = SS("");
+    out->evidence = SS("");
+}
+
 /* ---- 内建 echo：注册表的最小可用样例 ---- */
 
 struct LcEchoTool {

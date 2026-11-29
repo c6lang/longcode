@@ -14,14 +14,33 @@ module lc.app;
 import std.core.types;
 import std.text.str;
 import lc.cfg;
+import lc.tool;
+import lc.tools.fs;
+import lc.tools.search;
+
+/* 工具注册表在这里汇总；以后新增 lc.tools.* 只改这一处。 */
+static int!error lcapp_register_tools(LcRegistry *reg)
+{
+    try lcreg_add_builtin(reg);
+    try lcfs_add_tools(reg);
+    try lcsearch_add_tools(reg);
+    return 0;
+}
 
 static int lcapp_demo(LcConfig *c)
 {
+    LcRegistry reg = { 0 };
+
     printf("%s %s\n", LC_PROGRAM, LC_VERSION);
     printf("%s\n", f"workspace = {c->workspace.s}");
     printf("%s\n", f"base_url  = {c->base_url.s}");
     printf("%s\n", f"model     = {c->model.s}");
     printf("%s\n", f"max_steps = {c->max_steps}");
+    lcapp_register_tools(&reg) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    printf("%s\n", f"tools     = {lcreg_count(&reg)}");
     return 0;
 }
 

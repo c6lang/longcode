@@ -7,3 +7,5 @@ lc.tool  0x6103
 lc.agent 0x6104
 lc.llm   0x6105
 lc.tui   0x6106
+lc.tools.fs 0x6107
+lc.tools.search 0x6108
