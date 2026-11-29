@@ -25,6 +25,7 @@ make build          # 产物 build/longcode
 make test           # 跑所有 test "..." { } 块（按模块逐个跑）
 make test-e2e       # 伪终端里跑真 TUI：按键、画面、state.json
 make link-audit     # 交付判据：单文件、无 NEEDED、无 PT_INTERP
+make install        # 装到 ~/.local/bin；换前缀 make install PREFIX=/usr/local
 make run ARGS="--demo"
 make run ARGS="--headless \"写个证明\""          # 只讨论，打印计划后退出 3
 make run ARGS="--headless --yes \"写个证明\""    # 确认后跑完自主回合
