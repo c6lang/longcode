@@ -74,4 +74,4 @@ AES-128-GCM / ChaCha20-Poly1305，证书链结构校验），配 `proxy` 时先�
 
 ## 许可
 
-MIT
+[MIT](LICENSE)，与 c6 项目一致。
