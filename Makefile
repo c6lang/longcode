@@ -11,7 +11,12 @@
 C6_ROOT ?= /home/winger/c6
 C6C     ?= $(C6_ROOT)/c6c/build/c6c
 
-.PHONY: all build test test-e2e check run link-audit clean
+# 安装位置：默认 ~/.local/bin（一般已在 PATH 里）。
+# 换前缀用 make install PREFIX=/usr/local；打包临时根用 DESTDIR。
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
+
+.PHONY: all build test test-e2e check run link-audit install clean
 
 all: build
 
@@ -49,6 +54,12 @@ link-audit: build
 	@if readelf -lW build/longcode 2>/dev/null | grep -q INTERP; then \
 		echo "link-audit: 出现 PT_INTERP"; exit 1; fi
 	@echo "link-audit: ok（单文件、无 NEEDED、无 PT_INTERP）"
+
+# 安装前先过 link-audit：装进 PATH 的必须是判据通过的那一个。
+install: link-audit
+	install -d "$(DESTDIR)$(BINDIR)"
+	install -m 0755 build/longcode "$(DESTDIR)$(BINDIR)/longcode"
+	@echo "installed: $(DESTDIR)$(BINDIR)/longcode"
 
 run: build
 	./build/longcode $(ARGS)
