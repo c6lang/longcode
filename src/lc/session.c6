@@ -142,6 +142,7 @@ int!error lcsess_event(LcSession *s, Str kind, Str detail)
     if (fprintf(s->f, "{\"seq\":%d,\"kind\":\"%.*s\",\"detail\":\"%s\"}\n",
                 s->seq, kind.s.len, kind.s.data, clean) < 0)
         return err(LCSESS_EWRITE, "会话日志写入失败");
+    fflush(s->f);
     s->seq++;
     return 0;
 }

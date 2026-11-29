@@ -1,12 +1,15 @@
 /* lc/tui —— 异步控制台（v0）。
  *
  * 一个 `async` 循环：画面板 → `await c6_io(0, EV_READ)` 等按键 → 处理。
- * 现在支持 r（跑一轮 mock agent）、q（退出）。面板直接看 lc.state /
- * lc.verify / lc.monitor / lc.session 的实时状态，不另建一份 UI 状态。
+ * `r` 把 agent 放到 fork 出来的子进程里跑，父进程只等退出 pipe 并继续接收
+ * 按键/重绘；会话事件从 JSONL 末尾回读。支持 y 确认、r 开工、q 退出。
  */
 module lc.tui;
 
+#include <signal.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "lc/str.h"
@@ -28,7 +31,31 @@ struct LcTui {
     Str task;
     Str last;
     int quit;
+    int child_pid;
+    int watch_fd;
+    char msg[256];
+    char event[512];
+    Str last_event;
 };
+
+/* 从 JSONL 会话里读最后一行给父进程显示（子进程只写不共享内存）。 */
+static void lctui_tail(LcTui *t)
+{
+    char line[512] = { 0 };
+    char last[512] = { 0 };
+    FILE *f = 0;
+
+    if (t->ag == 0 || t->ag->sess == 0 || t->ag->sess->path[0] == 0)
+        return;
+    f = fopen(t->ag->sess->path, "rb");
+    if (f == 0)
+        return;
+    while (fgets(line, sizeof line, f) != 0)
+        snprintf(last, sizeof last, "%s", line);
+    fclose(f);
+    snprintf(t->event, sizeof t->event, "%s", last);
+    t->last_event = str(t->event);
+}
 
 static void lctui_line(FILE *out, Str label, Str value)
 {
@@ -68,10 +95,85 @@ void lctui_draw(LcTui *t, FILE *out)
             ag->mon->n, ag->sess->seq);
     if (ag->st->answer.s.len > 0)
         lctui_line(out, SS("回答"), ag->st->answer);
+    lctui_tail(t);
+    if (t->last_event.s.len > 0)
+        lctui_line(out, SS("事件"), t->last_event);
+    fprintf(out, "  agent %s\n",
+            t->child_pid > 0 ? "后台运行中" : "空闲");
     if (t->last.s.len > 0)
         lctui_line(out, SS("最近"), t->last);
     fprintf(out, "────────────────────────────────────────\n");
     fprintf(out, "  y 确认计划   r 跑一轮   q 退出\n");
+}
+
+/* 子进程里跑完整 agent；父进程只等 pipe，不阻塞渲染/按键。 */
+static int lctui_spawn(LcTui *t)
+{
+    int pfd[2] = { -1, -1 };
+    int pid = 0;
+    int rc = 1;
+
+    if (pipe(pfd) != 0)
+        return -1;
+    if (t->ag->sess != 0 && t->ag->sess->f != 0)
+        fflush(t->ag->sess->f);
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        t->ag->interactive = 0;
+        lcagent_run(t->ag) catch e {
+            (void)e;
+            rc = 1;
+            goto child_done;
+        };
+        rc = 0;
+child_done:
+        (void)write(pfd[1], "x", 1);
+        close(pfd[1]);
+        _exit(rc);
+    }
+    close(pfd[1]);
+    t->child_pid = pid;
+    t->watch_fd = pfd[0];
+    return 0;
+}
+
+async int lctui_watch(void *vp)
+{
+    LcTui *t = (LcTui *)vp;
+    char c = 0;
+    int status = 0;
+    int r = 0;
+
+    if (t->watch_fd < 0 || t->child_pid <= 0)
+        return 0;
+    if (await c6_io(t->watch_fd, C6_CO_EV_READ) <= 0) {
+        close(t->watch_fd);
+        t->watch_fd = -1;
+        return 0;
+    }
+    (void)read(t->watch_fd, &c, 1);
+    close(t->watch_fd);
+    t->watch_fd = -1;
+    r = waitpid(t->child_pid, &status, 0);
+    if (r == t->child_pid) {
+        if (status == 0)
+            t->last = SS("后台 agent 完成");
+        else {
+            snprintf(t->msg, sizeof t->msg, "后台 agent 退出 status=%d",
+                     status);
+            t->last = str(t->msg);
+        }
+    }
+    t->child_pid = 0;
+    lctui_draw(t, stdout);
+    fflush(stdout);
+    return 0;
 }
 
 async int lctui_loop(void *vp)
@@ -87,6 +189,14 @@ async int lctui_loop(void *vp)
         if (read(0, &c, 1) != 1)
             break;
         if (c == 'q' || c == 'Q') {
+            if (t->child_pid > 0) {
+                (void)kill(t->child_pid, SIGTERM);
+                (void)waitpid(t->child_pid, 0, 0);
+                if (t->watch_fd >= 0)
+                    close(t->watch_fd);
+                t->watch_fd = -1;
+                t->child_pid = 0;
+            }
             t->quit = 1;
             break;
         }
@@ -100,11 +210,16 @@ async int lctui_loop(void *vp)
                 t->last = SS("先按 y 确认计划");
                 continue;
             }
-            lcagent_run(t->ag) catch e {
-                t->last = e.msg;
-                goto drawn;
-            };
-            t->last = SS("一轮结束");
+            if (t->child_pid > 0) {
+                t->last = SS("后台 agent 还在跑");
+                continue;
+            }
+            if (lctui_spawn(t) != 0) {
+                t->last = SS("起后台 agent 失败");
+                continue;
+            }
+            co lctui_watch(t);
+            t->last = SS("后台 agent 已启动");
         }
 drawn:
         ;

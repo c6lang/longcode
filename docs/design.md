@@ -120,9 +120,10 @@ interface Tool {
 - 渲染任务等事件通道与定时器，只在有变化时重绘；
 - 取消用 `acancel`/`abudget` 的安全点，`Esc` 叫停当前回合。
 
-v0 已用 `co` 起一个 `async` 任务，在 `await c6_io(0, EV_READ)` 上等按键，
-面板是纯函数 `(状态) → 文本`，可直接断言；按键 r 同步跑一轮 agent，q 退。
-事件总线（多任务 fan-in）后续再用 `achan`。
+v0 已用 `co` 起输入任务与 watcher 任务：输入任务在
+`await c6_io(0, EV_READ)` 上等按键，watcher 等子进程退出 pipe；`r` 把
+agent fork 到子进程，父进程通过 `.longcode/session.jsonl` 尾部事件显示进度，
+不阻塞渲染/按键。面板是纯函数 `(状态) → 文本`，可直接断言。
 
 ## 6. 验证闸门
 
