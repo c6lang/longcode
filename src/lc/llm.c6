@@ -1,23 +1,34 @@
-/* lc/llm —— 模型客户端抽象。
+/* lc/llm —— 模型客户端。
  *
- * v0 只实现 mock：按固定脚本吐工具调用，用于打通垂直切片和离线测试。
- * 真实 HTTP 客户端（OpenAI 兼容 / Anthropic / Ollama）后续接在
- * lcllm_next 里；provider 的 base_url/model/api_key/proxy 已从 lc.provider
- * 带进来，proxy 按 HTTP CONNECT 语义交给传输层。
+ * mock 按固定脚本吐工具调用，用于离线打通垂直切片；HTTP 分支走
+ * OpenAI 兼容的 `/chat/completions`，把模型回复解析成
+ * `{"tool":"...","args":"{...}"}`（args 用字符串，避免再实现一遍 JSON
+ * 序列化）。base_url 是 http:// 时支持 HTTP 代理（绝对 URI 转发）；
+ * https:// 与代理 CONNECT+TLS 还没接，明确报错，不静默降级。
  */
 module lc.llm;
+
+#include <stdio.h>
+#include <string.h>
 
 #include "lc/str.h"
 
 import std.core.types;
 import std.text.str;
+import std.net.url;
+import std.net.tcp;
+import std.net.httpc;
+import std.data.json;
 import lc.cfg;
 import lc.state;
 
 enum Error {
     LLLM_EDONE = 1,      /* mock 脚本结束 */
-    LLLM_ENET = 2,       /* 真实供应商尚未接通 */
+    LLLM_ENET = 2,       /* 连不上供应商 */
     LLLM_EARGS = 3,      /* 参数为空 */
+    LLLM_ETLS = 4,       /* HTTPS 传输尚未接通 */
+    LLLM_EPROTO = 5,     /* 回复不符合约定 */
+    LLLM_EHTTP = 6,      /* 供应商返回非 2xx */
 };
 
 struct LcToolCall {
@@ -85,14 +96,261 @@ static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
     return 0;
 }
 
-int!error lcllm_next(LcLlm *l, LcState *st, LcToolCall *out)
+static Str!error lcllm_dup(Arena *a, Str src)
 {
-    (void)st;
+    char *p = try a->alloc_str(src.s.len);
+    Str out = { { p, src.s.len } };
+
+    memcpy(p, src.s.data, (usize)src.s.len);
+    return out;
+}
+
+/* 把 JSON 字符串转义后写进 out（调用方给足够大的缓冲）。 */
+static void lcllm_esc(Str in, char *out, int cap)
+{
+    int i = 0;
+    int n = 0;
+
+    for (i = 0; i < in.s.len && n < cap - 8; i++) {
+        char c = in.s.data[i];
+
+        if (c == '"' || c == '\\') {
+            out[n++] = '\\';
+            out[n++] = c;
+        } else if (c == '\n') {
+            out[n++] = '\\';
+            out[n++] = 'n';
+        } else if (c == '\r') {
+            out[n++] = '\\';
+            out[n++] = 'r';
+        } else if (c == '\t') {
+            out[n++] = '\\';
+            out[n++] = 't';
+        } else {
+            out[n++] = c;
+        }
+    }
+    out[n] = 0;
+}
+
+static int!error lcllm_cstr(Str in, char *out, int cap)
+{
+    if (in.s.len <= 0 || in.s.len >= cap)
+        return err(LLLM_EARGS, "主机名或路径为空/太长");
+    memcpy(out, in.s.data, (usize)in.s.len);
+    out[in.s.len] = 0;
+    return 0;
+}
+
+/* 模型回复的内容字段：允许 ```json 围栏，解析成工具调用。 */
+static int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
+{
+    int start = 0;
+    int end = content.s.len;
+    Json doc = { 0 };
+    Json *tool = 0;
+    Json *args = 0;
+
+    if (a == 0)
+        return err(LLLM_EARGS, "解析模型回复需要 Arena");
+    while (start < end && (content.s.data[start] == ' '
+                           || content.s.data[start] == '\n'
+                           || content.s.data[start] == '\r'
+                           || content.s.data[start] == '\t'))
+        start++;
+    if (end - start >= 3 && content.s.data[start] == '`') {
+        while (start < end && content.s.data[start] != '\n')
+            start++;
+        if (start < end)
+            start++;
+    }
+    while (end > start && (content.s.data[end - 1] == ' '
+                           || content.s.data[end - 1] == '\n'
+                           || content.s.data[end - 1] == '\r'
+                           || content.s.data[end - 1] == '\t'))
+        end--;
+    if (end - start >= 3 && content.s.data[end - 1] == '`') {
+        while (end > start && content.s.data[end - 1] == '`')
+            end--;
+        while (end > start && content.s.data[end - 1] == '\n')
+            end--;
+    }
+    doc = try a->json_parse((Str){ { content.s.data + start, end - start } });
+    tool = doc.get("tool");
+    if (tool == 0)
+        tool = doc.get("name");
+    args = doc.get("args");
+    if (tool == 0 || tool->kind != JSTR || args == 0)
+        return err(LLLM_EPROTO, "模型回复缺 tool/args");
+    out->name = try lcllm_dup(a, tool->s);
+    if (args->kind == JSTR)
+        out->args = try lcllm_dup(a, args->s);
+    else
+        return err(LLLM_EPROTO, "args 必须是 JSON 字符串");
+    return 0;
+}
+
+/* 一次 HTTP POST；http:// 可以走代理，https:// 明确报未接通。 */
+static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
+{
+    static const char sysprompt[] =
+        "你是 longcode 的编程代理。只输出一个 JSON 对象，格式为 "
+        "{\"tool\":\"工具名\",\"args\":\"参数JSON字符串\"}。"
+        "可用工具：plan_write、todo_write、write_file、edit_file、"
+        "read_file、run、build、test、done。不要解释，不要 Markdown。";
+    char host[256] = { 0 };
+    char phost[256] = { 0 };
+    char hosthdr[300] = { 0 };
+    char path[1024] = { 0 };
+    char target[1280] = { 0 };
+    char user[2048] = { 0 };
+    char esys[2048] = { 0 };
+    char euser[2048] = { 0 };
+    char body[6144] = { 0 };
+    char auth[1024] = { 0 };
+    char req[8192] = { 0 };
+    char raw[65536] = { 0 };
+    char rbody[32768] = { 0 };
+    Url bu = { 0 };
+    Url pu = { 0 };
+    Tcp sock = { 0 };
+    Response res = { 0 };
+    Json doc = { 0 };
+    Json *choices = 0;
+    Json *first = 0;
+    Json *msg = 0;
+    Str content = { { (char *)0, 0 } };
+    Str rs = { { (char *)0, 0 } };
+    int port = 0;
+    int pport = 0;
+    int n = 0;
+    int r = 0;
+    int blen = 0;
+    int reqlen = 0;
+    int via_proxy = 0;
+    int pr = 0;
+
+    if (l == 0 || a == 0 || out == 0)
+        return err(LLLM_EARGS, "模型调用输出为空");
+    if (l->base_url.s.len == 0)
+        return err(LLLM_EARGS, "供应商没有 base_url");
+    bu = url_parse(l->base_url.s);
+    if (!bu.ok || !bu.is_abs || !bu.has_host())
+        return err(LLLM_EARGS, "base_url 不是合法绝对 URL");
+    if (bu.scheme.eq(SS("https")))
+        return err(LLLM_ETLS, "HTTPS 供应商传输尚未接通（标题同 proxy）");
+    if (!bu.scheme.eq(SS("http")))
+        return err(LLLM_EARGS, "base_url 只支持 http://");
+    try lcllm_cstr(bu.host, host, (int)sizeof host);
+    port = bu.effective_port();
+    if (port <= 0)
+        port = 80;
+    if (bu.port_str.s.len > 0)
+        snprintf(hosthdr, sizeof hosthdr, "%s:%d", host, port);
+    else
+        snprintf(hosthdr, sizeof hosthdr, "%s", host);
+
+    snprintf(path, sizeof path, "%.*s", bu.path.s.len > 0 ? bu.path.s.len : 1,
+             bu.path.s.len > 0 ? bu.path.s.data : "/");
+    if (bu.query.s.len > 0)
+        snprintf(path + strlen(path), sizeof path - strlen(path),
+                 "?%.*s", bu.query.s.len, bu.query.s.data);
+    if (strstr(path, "/chat/completions") == 0) {
+        int used = (int)strlen(path);
+
+        snprintf(path + used, sizeof path - used, "%schat/completions",
+                 used > 0 && path[used - 1] == '/' ? "" : "/");
+    }
+
+    if (l->proxy.s.len > 0) {
+        pu = url_parse(l->proxy.s);
+        if (!pu.ok || !pu.has_host() || pu.scheme.eq(SS("https")))
+            return err(LLLM_EARGS, "proxy 必须是 http://host:port");
+        try lcllm_cstr(pu.host, phost, (int)sizeof phost);
+        pport = pu.port_str.s.len > 0 ? pu.port : 8080;
+        via_proxy = 1;
+        snprintf(target, sizeof target, "http://%s%.*s",
+                 hosthdr, (int)strlen(path), path);
+    } else {
+        snprintf(target, sizeof target, "%s", path);
+    }
+
+    snprintf(user, sizeof user,
+             "目标：%.*s\n计划：%.*s\n待办：%d 条\n"
+             "请给出下一步工具调用。",
+             st != 0 ? st->goal.s.len : 0,
+             st != 0 ? st->goal.s.data : "",
+             st != 0 ? st->plan.s.len : 0,
+             st != 0 ? st->plan.s.data : "",
+             st != 0 ? st->ntodos : 0);
+    lcllm_esc(SS(sysprompt), esys, (int)sizeof esys);
+    lcllm_esc(str(user), euser, (int)sizeof euser);
+    if (l->api_key.s.len > 0) {
+        snprintf(body, sizeof body,
+                 "{\"model\":\"%.*s\",\"temperature\":0,"
+                 "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                 "{\"role\":\"user\",\"content\":\"%s\"}]}",
+                 l->model.s.len, l->model.s.data, esys, euser);
+    } else {
+        snprintf(body, sizeof body,
+                 "{\"model\":\"%.*s\",\"temperature\":0,"
+                 "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                 "{\"role\":\"user\",\"content\":\"%s\"}]}",
+                 l->model.s.len, l->model.s.data, esys, euser);
+    }
+    blen = (int)strlen(body);
+    if (l->api_key.s.len > 0)
+        snprintf(auth, sizeof auth, "Authorization: Bearer %.*s\r\n",
+                 l->api_key.s.len, l->api_key.s.data);
+    reqlen = snprintf(req, sizeof req,
+                      "POST %s HTTP/1.1\r\nHost: %s\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %d\r\nConnection: close\r\n"
+                      "%s\r\n%s",
+                      target, hosthdr, blen, auth, body);
+    if (reqlen <= 0 || reqlen >= (int)sizeof req)
+        return err(LLLM_EARGS, "请求太大");
+
+    sock = tcp_connect(via_proxy ? phost : host, via_proxy ? pport : port,
+                       5000);
+    if (!sock.ok())
+        return err(LLLM_ENET, "连不上供应商");
+    if (sock.write_all(req, reqlen) != reqlen) {
+        sock.close_socket();
+        return err(LLLM_ENET, "请求写入失败");
+    }
+    while (n < (int)sizeof raw - 1
+           && (r = sock.read_bytes(raw + n, (int)sizeof raw - 1 - n)) > 0)
+        n += r;
+    sock.close_socket();
+    if (n <= 0)
+        return err(LLLM_ENET, "供应商没有响应");
+
+    rs = (Str){ { raw, n } };
+    pr = parse_response(rs, &res, rbody, (int)sizeof rbody);
+    if (pr != 1)
+        return err(LLLM_EPROTO, "HTTP 响应解析失败");
+    if (res.status < 200 || res.status >= 300)
+        return err(LLLM_EHTTP, "供应商返回非 2xx");
+    doc = try a->json_parse(res.body);
+    choices = doc.get("choices");
+    first = choices != 0 ? choices->at(0) : 0;
+    msg = first != 0 ? first->get("message") : 0;
+    if (msg == 0)
+        return err(LLLM_EPROTO, "回复缺 choices[0].message");
+    content = msg->get_str("content", "");
+    if (content.s.len == 0)
+        return err(LLLM_EPROTO, "回复 content 为空");
+    return try lcllm_parse_reply(a, content, out);
+}
+
+int!error lcllm_next(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
+{
     if (l == 0 || out == 0)
         return err(LLLM_EARGS, "模型调用输出为空");
     if (l->kind.eq(SS("mock")))
         return try lcllm_mock(l, out);
-    return err(LLLM_ENET, "真实 HTTP 供应商尚未接通（proxy 已记录）");
+    return try lcllm_http(l, st, a, out);
 }
 
 test "mock 按脚本吐调用" {
@@ -103,17 +361,49 @@ test "mock 按脚本吐调用" {
     lcllm_init(&l, &c);
     if (!l.kind.eq(SS("mock")))
         return err(1, "默认配置应该走 mock");
-    try lcllm_next(&l, 0, &call);
+    try lcllm_next(&l, 0, 0, &call);
     if (!call.name.eq(SS("plan_write")))
         return err(2, "第一步不是 plan_write");
-    try lcllm_next(&l, 0, &call);
+    try lcllm_next(&l, 0, 0, &call);
     if (!call.name.eq(SS("todo_write")))
         return err(3, "第二步不是 todo_write");
     l.step = 6;
-    lcllm_next(&l, 0, &call) catch e {
+    lcllm_next(&l, 0, 0, &call) catch e {
         if (e.id != LLLM_EDONE)
             return err(4, "脚本结束后错误码不对");
         return 0;
     };
     return err(5, "脚本结束后没有报错");
+}
+
+test "解析模型回复里的工具调用" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolCall call = { 0 };
+
+    try lcllm_parse_reply(&a, SS("```json\n"
+        "{\"tool\":\"write_file\",\"args\":\"{\\\"path\\\":\\\"x\\\"}\"}\n"
+        "```"), &call);
+    if (!call.name.eq(SS("write_file")))
+        return err(1, "工具名不对");
+    if (!call.args.eq(SS("{\"path\":\"x\"}")))
+        return err(2, "参数串不对");
+}
+
+test "https 明确报未接通" {
+    LcConfig c = lcfg_literal();
+    LcLlm l = { 0 };
+    LcToolCall call = { 0 };
+    static u8 buf[8192];
+    Arena a = arena_make(buf, sizeof buf);
+
+    lcllm_init(&l, &c);
+    l.kind = SS("openai");
+    l.base_url = SS("https://api.example.com/v1");
+    lcllm_next(&l, 0, &a, &call) catch e {
+        if (e.id != LLLM_ETLS)
+            return err(1, "https 应该报 ETLS");
+        return 0;
+    };
+    return err(2, "https 没有报错");
 }

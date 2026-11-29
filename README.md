@@ -9,8 +9,9 @@
 
 ## 状态
 
-0.1.0 骨架：CLI、配置、单文件静态交付判据已经就位；自主循环、工具集、
-异步 TUI 正在按 [docs/design.md](docs/design.md) 落地。
+0.1.0：CLI、配置、27 个工具、mock 与 OpenAI 兼容 HTTP 模型客户端、
+自主回合循环、JSONL 会话日志、C6 async TUI v0 已经落地；headless 垂直
+切片与 HTTP/代理均端到端跑通。HTTPS/CONNECT 传输与会话恢复待做。
 
 ## 构建
 
@@ -21,6 +22,8 @@ make build          # 产物 build/longcode
 make test           # 跑所有 test "..." { } 块
 make link-audit     # 交付判据：单文件、无 NEEDED、无 PT_INTERP
 make run ARGS="--demo"
+make run ARGS="--headless \"写个证明\""   # 跑一轮自主回合
+make run                                   # 进 async TUI（r 跑，q 退）
 ```
 
 换机器时：
@@ -45,6 +48,11 @@ make C6_ROOT=/path/to/c6 build
 供应商字段：`name`、`kind`（openai/ollama/anthropic/mock）、`base_url`、
 `model`、`api_key_env`（推荐，从环境变量取凭据）、`api_key`（直接写，
 不推荐）、`proxy`（如 `http://127.0.0.1:7890`，留空直连）。
+
+模型客户端当前支持 `http://` 的 OpenAI 兼容 `/chat/completions`：
+直连时用 origin-form，配 `proxy` 时向代理发绝对 URI（HTTP 代理转发）。
+`https://` 和代理 `CONNECT` + TLS 尚未接通，会明确报错，不会静默降级；
+`model: mock` 走离线脚本，用于测试。
 
 选择优先级：`--provider NAME` > `LONGCODE_PROVIDER` > 文件里的
 `provider:` > 列表第一个。配置路径可用 `LONGCODE_CONFIG` 指定。

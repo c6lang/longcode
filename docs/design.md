@@ -1,6 +1,6 @@
 # longcode 设计
 
-> 状态：0.1.0 骨架 · 本文回答「为什么长这样」，README 回答「怎么跑」。
+> 状态：0.1.0 · 骨架/工具/mock/HTTP/async TUI v0 已落地；本文回答「为什么长这样」，README 回答「怎么跑」。
 
 ## 1. 定位与非目标
 
@@ -120,8 +120,9 @@ interface Tool {
 - 渲染任务等事件通道与定时器，只在有变化时重绘；
 - 取消用 `acancel`/`abudget` 的安全点，`Esc` 叫停当前回合。
 
-事件用 `achan` 传递；面板是纯函数：`(状态, 终端尺寸) → 帧`；帧差分后
-只写变化的 ANSI span。这样 TUI 不阻塞、可测试（帧可以直接断言）。
+v0 已用 `co` 起一个 `async` 任务，在 `await c6_io(0, EV_READ)` 上等按键，
+面板是纯函数 `(状态) → 文本`，可直接断言；按键 r 同步跑一轮 agent，q 退。
+事件总线（多任务 fan-in）后续再用 `achan`。
 
 ## 6. 验证闸门
 
@@ -171,8 +172,9 @@ interface Tool {
 ## 10. 路线图
 
 - **P0**（当前）：骨架、CLI、静态交付判据、设计定稿；
-- **P1**：工具注册表 + 文件/补丁/搜索/run + mock LLM + headless 自主回合；
-- **P2**：C6 async TUI 控制台 + 确认闸门 + 验证闸门 + git 提交；
+- **P1**：工具注册表 + 文件/补丁/搜索/run + mock LLM + headless 自主回合 ✅；
+- **P2**：C6 async TUI v0 + 验证闸门 ✅；确认闸门、git 提交待接；
+- **P3**：HTTPS/CONNECT + TLS、会话恢复、流式 SSE；
 - **P3**：会话 JSONL/恢复、项目记忆、worktree 隔离；
 - **P4**：监工模式（worker profile、事件驱动、台账、认领）；
 - **P5**：真实端点（TLS 1.3 客户端）、图片输入、剪贴板。

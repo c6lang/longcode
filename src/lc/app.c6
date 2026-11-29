@@ -57,6 +57,7 @@ static int lcapp_demo(LcConfig *c)
     LcMonitor mon = { 0 };
 
     lcst_init(&st);
+    st.goal = c->task;
     lcv_init(&v);
     lcmon_init(&mon);
     printf("%s %s\n", LC_PROGRAM, LC_VERSION);
@@ -90,6 +91,7 @@ static int lcapp_headless(LcConfig *c)
     int rc = 0;
 
     lcst_init(&st);
+    st.goal = c->task;
     lcv_init(&v);
     lcmon_init(&mon);
     lcapp_register_tools(&reg, &st, &v, &mon) catch e {
@@ -140,6 +142,7 @@ static int lcapp_tui(LcConfig *c)
     Arena a = arena_make(buf, sizeof buf);
 
     lcst_init(&st);
+    st.goal = c->task;
     lcv_init(&v);
     lcmon_init(&mon);
     lcapp_register_tools(&reg, &st, &v, &mon) catch e {
