@@ -103,6 +103,11 @@ static int lcapp_headless(LcConfig *c)
         fprintf(stderr, "%s\n", f"longcode: {e.msg}");
         return 2;
     };
+    lcsess_recover(&sess, &st) catch e {
+        (void)e;
+        goto recovered;
+    };
+recovered:
     lcsess_event(&sess, SS("task"), c->task) catch e {
         (void)e;
         goto task_logged;

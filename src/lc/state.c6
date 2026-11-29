@@ -54,6 +54,14 @@ Str!error lcst_dup(LcState *s, Str v)
     return str(p);
 }
 
+int!error lcst_set_goal(LcState *s, Str goal)
+{
+    if (s == 0)
+        return err(LCST_ENOMEM, "状态为空");
+    s->goal = try lcst_dup(s, goal);
+    return 0;
+}
+
 int!error lcst_set_plan(LcState *s, Str plan)
 {
     s->plan = try lcst_dup(s, plan);

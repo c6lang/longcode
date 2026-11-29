@@ -16,6 +16,7 @@ module lc.session;
 import std.core.types;
 import std.text.str;
 import std.os.fs;
+import lc.state;
 
 enum Error {
     LCSESS_EOPEN = 1,      /* 日志/目录打不开 */
@@ -85,6 +86,52 @@ mkdir_done:
     return 0;
 }
 
+/* 从一行 JSONL 里抠出 task 事件的 detail（写入时已把引号压成空格）。 */
+static int lcsess_task_detail(char *line, char *out, int cap)
+{
+    char *kind = 0;
+    char *d = 0;
+    int n = 0;
+
+    kind = strstr(line, "\"kind\":\"task\"");
+    if (kind == 0)
+        return 0;
+    d = strstr(line, "\"detail\":\"");
+    if (d == 0)
+        return 0;
+    d += 10;
+    while (*d != 0 && *d != '"' && n < cap - 1)
+        out[n++] = *d++;
+    out[n] = 0;
+    return 1;
+}
+
+/* 重启后把最后一次 task 恢复成 state.goal；没有日志就静默返回。 */
+int!error lcsess_recover(LcSession *s, LcState *st)
+{
+    char line[2048] = { 0 };
+    char detail[1024] = { 0 };
+    FILE *f = 0;
+    int found = 0;
+
+    if (s == 0 || st == 0)
+        return err(LCSESS_EOPEN, "会话/状态为空");
+    /* 当前任务非空时以当前任务为准，恢复只在空 goal 上兜底。 */
+    if (st->goal.s.len > 0)
+        return 0;
+    f = fopen(s->path, "rb");
+    if (f == 0)
+        return 0;
+    while (fgets(line, sizeof line, f) != 0) {
+        if (lcsess_task_detail(line, detail, (int)sizeof detail))
+            found = 1;
+    }
+    fclose(f);
+    if (found)
+        try lcst_set_goal(st, str(detail));
+    return 0;
+}
+
 int!error lcsess_event(LcSession *s, Str kind, Str detail)
 {
     char clean[LCSESS_DETAIL] = { 0 };
@@ -107,7 +154,7 @@ void lcsess_close(LcSession *s)
     }
 }
 
-test "追加两条事件并回读" {
+test "追加事件并恢复最后一次任务" {
     LcSession s = { 0 };
     char dir[128] = { 0 };
     char path[256] = { 0 };
@@ -118,10 +165,22 @@ test "追加两条事件并回读" {
     snprintf(dir, sizeof dir, "/tmp/lcsess-%d", (int)getpid());
     (void)mkdir(dir, 0755);
     try lcsess_open(&s, str(dir));
+    try lcsess_event(&s, SS("task"), SS("恢复这条任务"));
     try lcsess_event(&s, SS("tool"), SS("read_file \"ok\""));
     try lcsess_event(&s, SS("done"), SS("中文摘要"));
-    if (s.seq != 2)
+    if (s.seq != 3)
         return err(1, "事件序号不对");
+    lcsess_close(&s);
+
+    {
+        LcState st = { 0 };
+
+        lcst_init(&st);
+        try lcsess_open(&s, str(dir));
+        try lcsess_recover(&s, &st);
+        if (!st.goal.eq(SS("恢复这条任务")))
+            return err(10, "会话恢复的 goal 不对");
+    }
     lcsess_close(&s);
 
     snprintf(path, sizeof path, "%s/%s/%s", dir, LCSESS_DIR, LCSESS_FILE);
@@ -136,6 +195,6 @@ test "追加两条事件并回读" {
     snprintf(path, sizeof path, "%s/%s", dir, LCSESS_DIR);
     (void)rmdir(path);
     (void)rmdir(dir);
-    if (lines != 2)
+    if (lines != 3)
         return err(3, "日志行数不对");
 }
