@@ -24,6 +24,7 @@ module lc.agent;
 import std.core.types;
 import std.text.str;
 import std.os.poll;
+import std.data.json;
 import lc.cfg;
 import lc.tool;
 import lc.tools.fs;
@@ -57,6 +58,7 @@ struct LcAgent {
     int interactive;    /* 1 = 可以读 stdin 回答 ask_user */
     int ctl_fd;         /* 控制管道读端；0 = 没有（独立/测试形态） */
     int quit;           /* 控制管道收到 'q' */
+    int worker_id;      /* >0 = 当前是第几号子代理；0 = 监工自己 */
 };
 
 static int lcag_is_write(Str name)
@@ -126,6 +128,44 @@ static void lcag_log(LcAgent *ag, Str kind, Str detail)
         (void)e;
         return;
     };
+}
+
+/* 子代理退出前自己收口：台账状态与汇总事件都由它写进最终快照。 */
+static void lcag_worker_summary(LcAgent *ag, int rc)
+{
+    int state = rc == 0 ? LCW_DONE : LCW_STOPPED;
+    LcToolResult r = { 0 };
+    Str args = SS("{}");
+    Str note = { 0 };
+    Str detail = { 0 };
+
+    if (ag == 0 || ag->worker_id <= 0 || ag->mon == 0
+        || ag->reg == 0 || ag->a == 0)
+        return;
+    note = str(f"rc={rc}");
+    lcmon_msg(ag->mon, ag->worker_id, note) catch e {
+        (void)e;
+        goto state_set;
+    };
+state_set:
+    lcmon_set_state(ag->mon, ag->worker_id, state) catch e {
+        (void)e;
+        goto summarize;
+    };
+summarize:
+    lcreg_invoke(ag->reg, SS("monitor_summary"), ag->a, &args,
+                 &r) catch e {
+        (void)e;
+        goto logged;
+    };
+    detail = r.body.s.len > 0 ? r.body : r.summary;
+    if (r.ok)
+        lcag_log(ag, SS("monitor"), detail);
+    else
+        lcag_log(ag, SS("tool_error"), detail);
+logged:
+    lcag_snapshot(ag);
+    ag->a->reset();
 }
 
 /* TUI 的用户消息是一条 <=4000 字节、带换行的原子管道写入。 */
@@ -299,7 +339,7 @@ int!error lcagent_run(LcAgent *ag)
         }
         if (ag->llm->role == LLLM_SUPERVISOR
             && call.name.eq(SS("spawn_worker")))
-            return try lcag_spawn_worker(ag);
+            return try lcag_spawn_worker(ag, call.args);
         lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
             lcag_log(ag, SS("tool_error"), e.msg);
             ag->a->reset();
@@ -321,8 +361,10 @@ int!error lcagent_run(LcAgent *ag)
         if (call.name.eq(SS("done"))) {
             lcag_log(ag, SS("done"), r.summary);
             lcag_snapshot(ag);
-            if (r.ok)
+            if (r.ok) {
+                lcag_worker_summary(ag, 0);
                 return 0;
+            }
             ag->a->reset();
             continue;
         }
@@ -338,35 +380,62 @@ int!error lcagent_run(LcAgent *ag)
         ag->a->reset();
     }
     lcag_snapshot(ag);
+    lcag_worker_summary(ag, LCAGENT_ESTEP);
     return err(LCAGENT_ESTEP, "步数用尽仍未完成");
 }
 
-/* 父进程只等子代理一个结果；细节已由子代理写进 state.json。 */
-static int!error lcag_wait_worker(pid_t pid)
+/* fork 前登记 worker：任务取 spawn_worker 参数，空则用当前目标。 */
+static int!error lcag_register_worker(LcAgent *ag, Str args)
+{
+    Json doc = { 0 };
+    Str task = { 0 };
+    int id = 0;
+
+    if (ag == 0 || ag->mon == 0 || ag->a == 0)
+        return err(LCAGENT_EINIT, "监工台账缺失");
+    doc = try ag->a->json_parse(args);
+    task = doc.get_str("task", "");
+    if (task.s.len == 0 && ag->st != 0)
+        task = ag->st->goal;
+    if (task.s.len == 0)
+        task = SS("未命名子任务");
+    id = try lcmon_add(ag->mon, task);
+    ag->a->reset();
+    return id;
+}
+
+/* 父进程只等子代理一个结果；退出码回填给台账和收盘汇总。 */
+static int!error lcag_wait_worker(pid_t pid, int *rc)
 {
     int status = 0;
 
+    if (rc == 0)
+        return err(LCAGENT_EINIT, "子代理退出码输出为空");
+    *rc = -1;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR)
             return err(LCAGENT_EWORKER, "等待子代理失败");
     }
     if (!WIFEXITED(status))
         return err(LCAGENT_EWORKER, "子代理被信号终止");
-    if (WEXITSTATUS(status) != 0)
+    *rc = WEXITSTATUS(status);
+    if (*rc != 0)
         return err(LCAGENT_EWORKER, "子代理失败");
     return 0;
 }
 
-/* 用户按 y 之后，监工 fork 一个子代理并把执行权交给它。会话日志由两边
- * 按顺序追加：监工在 fork 前已经停止写，子代理跑完后监工直接退出，父进程
- * 最后看到的 state.json 就是子代理写的，不会被子代理之后的重写盖掉。 */
-static int!error lcag_spawn_worker(LcAgent *ag)
+/* 用户按 y 之后，监工 fork 一个子代理并把执行权交给它。台账在 fork 前
+ * 登记，收盘汇总由子代理在退出前写；监工 fork 后只读退出码，不再写日志
+ * 或快照，所以最终 state.json 完全来自子代理。 */
+static int!error lcag_spawn_worker(LcAgent *ag, Str args)
 {
     pid_t pid = 0;
     int rc = 0;
+    int id = 0;
 
     if (ag == 0 || ag->llm == 0 || ag->a == 0)
         return err(LCAGENT_EINIT, "子代理初始化不完整");
+    id = try lcag_register_worker(ag, args);
     pid = fork();
     if (pid < 0)
         return err(LCAGENT_EWORKER, "fork 子代理失败");
@@ -375,6 +444,7 @@ static int!error lcag_spawn_worker(LcAgent *ag)
         ag->interactive = 0;
         ag->ctl_fd = -1;
         ag->quit = 0;
+        ag->worker_id = id;
         ag->a->reset();
         lcllm_begin_worker(ag->llm);
         lcagent_run(ag) catch e {
@@ -385,7 +455,7 @@ static int!error lcag_spawn_worker(LcAgent *ag)
 child_done:
         _exit(rc);
     }
-    return try lcag_wait_worker(pid);
+    return try lcag_wait_worker(pid, &rc);
 }
 
 test "mock 垂直切片：写文件、验收、done" {

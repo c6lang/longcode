@@ -212,6 +212,19 @@ def main():
           and "write_file" in chat_kinds
           and chat_kinds.index("confirmed") < chat_kinds.index("write_file"),
           repr(chat_kinds))
+    chat_sess = os.path.join(chat_work, ".longcode", "session.jsonl")
+    with open(chat_sess, "rb") as f:
+        chat_logs = [json.loads(ln) for ln in f.read().splitlines()
+                     if ln.strip()]
+    summaries = [e for e in chat_logs
+                 if e.get("kind") == "monitor"
+                 and "workers=1" in e.get("detail", "")]
+    workers = chat_state.get("workers", [])
+    wtask = workers[0].get("task", "") if workers else ""
+    check("监工收盘汇总",
+          bool(summaries) and bool(wtask) and wtask in summaries[-1]["detail"]
+          and workers[0].get("state") == 1,
+          repr((summaries[-1:] if summaries else [], workers)))
 
     # 连续两个需求：父进程不写日志，但要追平子进程用掉的序号。
     two_work, two_buf, two_rc = run_pty_two_tasks()
