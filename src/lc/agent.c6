@@ -110,7 +110,7 @@ int!error lcagent_run(LcAgent *ag)
         lcllm_next(ag->llm, ag->st, ag->a, &call) catch e {
             if (e.id == LLLM_EDONE)
                 return 0;
-            return e;
+            return err(e.id, e.msg);
         };
         if (!ag->confirmed && lcag_needs_confirm(call.name)) {
             lcag_log(ag, SS("blocked"), call.name);
@@ -121,7 +121,7 @@ int!error lcagent_run(LcAgent *ag)
         lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
             lcag_log(ag, SS("tool_error"), e.msg);
             ag->a->reset();
-            return e;
+            return err(e.id, e.msg);
         };
         if (call.name.eq(SS("ask_user"))
             && r.evidence.eq(SS("needs_user"))) {

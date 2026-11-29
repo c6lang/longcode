@@ -286,7 +286,7 @@ int!error lcprov_load_file(LcProviders *p, char *path)
     text = (Str){ (char[:]){ buf, n } };
     lcprov_load_text(p, text) catch e {
         free(buf);
-        return e;
+        return err(e.id, e.msg);
     };
     free(buf);
     return 0;

@@ -4,7 +4,8 @@
  * OpenAI 兼容的 `/chat/completions`，把模型回复解析成
  * `{"tool":"...","args":"{...}"}`（args 用字符串，避免再实现一遍 JSON
  * 序列化）。base_url 是 http:// 时支持 HTTP 代理（绝对 URI 转发）；
- * https:// 与代理 CONNECT+TLS 还没接，明确报错，不静默降级。
+ * https:// 走 std.net.tlsclient（TLS 1.3）；https 经 HTTP 代理的 CONNECT
+ * 隧道还没接，明确报错，不静默降级。
  */
 module lc.llm;
 
@@ -18,6 +19,7 @@ import std.text.str;
 import std.net.url;
 import std.net.tcp;
 import std.net.httpc;
+import std.net.tlsclient;
 import std.data.json;
 import lc.cfg;
 import lc.state;
@@ -198,7 +200,7 @@ static int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
     return 0;
 }
 
-/* 一次 HTTP POST；http:// 可以走代理，https:// 明确报未接通。 */
+/* 一次 HTTP(S) POST；http:// 可以走代理，https 直连。 */
 static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
 {
     static const char sysprompt[] =
@@ -236,6 +238,7 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     int blen = 0;
     int reqlen = 0;
     int via_proxy = 0;
+    int is_tls = 0;
     int pr = 0;
 
     if (l == 0 || a == 0 || out == 0)
@@ -245,14 +248,13 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     bu = url_parse(l->base_url.s);
     if (!bu.ok || !bu.is_abs || !bu.has_host())
         return err(LLLM_EARGS, "base_url 不是合法绝对 URL");
-    if (bu.scheme.eq(SS("https")))
-        return err(LLLM_ETLS, "HTTPS 供应商传输尚未接通（标题同 proxy）");
-    if (!bu.scheme.eq(SS("http")))
-        return err(LLLM_EARGS, "base_url 只支持 http://");
+    is_tls = bu.scheme.eq(SS("https"));
+    if (!is_tls && !bu.scheme.eq(SS("http")))
+        return err(LLLM_EARGS, "base_url 只支持 http(s)://");
     try lcllm_cstr(bu.host, host, (int)sizeof host);
     port = bu.effective_port();
     if (port <= 0)
-        port = 80;
+        port = is_tls ? 443 : 80;
     if (bu.port_str.s.len > 0)
         snprintf(hosthdr, sizeof hosthdr, "%s:%d", host, port);
     else
@@ -271,6 +273,8 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     }
 
     if (l->proxy.s.len > 0) {
+        if (is_tls)
+            return err(LLLM_ETLS, "HTTPS 经代理 CONNECT 尚未接通");
         pu = url_parse(l->proxy.s);
         if (!pu.ok || !pu.has_host() || pu.scheme.eq(SS("https")))
             return err(LLLM_EARGS, "proxy 必须是 http://host:port");
@@ -321,18 +325,43 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     if (reqlen <= 0 || reqlen >= (int)sizeof req)
         return err(LLLM_EARGS, "请求太大");
 
-    sock = tcp_connect(via_proxy ? phost : host, via_proxy ? pport : port,
-                       5000);
-    if (!sock.ok())
-        return err(LLLM_ENET, "连不上供应商");
-    if (sock.write_all(req, reqlen) != reqlen) {
+    if (is_tls) {
+        TlsClient tc = { 0 };
+
+        tls_connect(&tc, host, port, host, 1) catch e {
+            (void)e;
+            return err(LLLM_ENET, "HTTPS 连接失败");
+        };
+        tls_write(&tc, req, reqlen) catch e {
+            (void)e;
+            tls_close(&tc);
+            return err(LLLM_ENET, "HTTPS 请求写入失败");
+        };
+        while (n < (int)sizeof raw - 1) {
+            r = tls_read(&tc, raw + n, (int)sizeof raw - 1 - n) catch e {
+                (void)e;
+                tls_close(&tc);
+                return err(LLLM_ENET, "HTTPS 响应读取失败");
+            };
+            if (r <= 0)
+                break;
+            n += r;
+        }
+        tls_close(&tc);
+    } else {
+        sock = tcp_connect(via_proxy ? phost : host, via_proxy ? pport : port,
+                           5000);
+        if (!sock.ok())
+            return err(LLLM_ENET, "连不上供应商");
+        if (sock.write_all(req, reqlen) != reqlen) {
+            sock.close_socket();
+            return err(LLLM_ENET, "请求写入失败");
+        }
+        while (n < (int)sizeof raw - 1
+               && (r = sock.read_bytes(raw + n, (int)sizeof raw - 1 - n)) > 0)
+            n += r;
         sock.close_socket();
-        return err(LLLM_ENET, "请求写入失败");
     }
-    while (n < (int)sizeof raw - 1
-           && (r = sock.read_bytes(raw + n, (int)sizeof raw - 1 - n)) > 0)
-        n += r;
-    sock.close_socket();
     if (n <= 0)
         return err(LLLM_ENET, "供应商没有响应");
 
@@ -400,7 +429,7 @@ test "解析模型回复里的工具调用" {
         return err(2, "参数串不对");
 }
 
-test "https 明确报未接通" {
+test "https 连不上时报 ENET" {
     LcConfig c = lcfg_literal();
     LcLlm l = { 0 };
     LcToolCall call = { 0 };
@@ -409,10 +438,10 @@ test "https 明确报未接通" {
 
     lcllm_init(&l, &c);
     l.kind = SS("openai");
-    l.base_url = SS("https://api.example.com/v1");
+    l.base_url = SS("https://127.0.0.1:1/v1");
     lcllm_next(&l, 0, &a, &call) catch e {
-        if (e.id != LLLM_ETLS)
-            return err(1, "https 应该报 ETLS");
+        if (e.id != LLLM_ENET)
+            return err(1, "https 连不上应该报 ENET");
         return 0;
     };
     return err(2, "https 没有报错");
