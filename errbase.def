@@ -11,3 +11,4 @@ lc.tools.fs 0x6107
 lc.tools.search 0x6108
 lc.verify 0x6109
 lc.tools.exec 0x610a
+lc.tools.code 0x610b

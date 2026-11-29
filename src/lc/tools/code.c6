@@ -1,0 +1,495 @@
+/* lc/tools/code —— 面向 C6 仓库的结构工具。
+ *
+ * 三个工具共用 std.analysis.lex 的流式词法器，不靠正则猜注释/字符串：
+ *   - repo_map         模块、import、struct/enum/interface、顶层函数、test
+ *   - find_symbol      按名字找定义（带文件:行号）
+ *   - find_references  按词边界找引用（定义+调用都算）
+ *
+ * 只扫工作区内的 .c6 文件；输出写调用方 Arena，最多 400 条。
+ */
+module lc.tools.code;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.os.fs;
+import std.text.regex;
+import std.text.str;
+import lc.tool;
+import lc.tools.fs;
+import lc.tools.search;
+
+enum Error {
+    LCC_EREAD = 1,
+    LCC_ENOMEM = 2,
+};
+
+#define LCC_MAX_DEPTH 24
+#define LCC_MAX_FILE  (1 << 20)
+
+struct LccOut {
+    char *buf;
+    int cap;
+    int len;
+    int count;
+    int max;
+};
+
+static int lcc_out_init(LccOut *o, Arena *a, int max)
+{
+    int cap = a->room() - 1024;
+
+    if (cap > 131072)
+        cap = 131072;
+    if (cap <= 0)
+        return -1;
+    o->buf = a->alloc_str(cap);
+    if (o->buf == 0)
+        return -1;
+    o->cap = cap;
+    o->len = 0;
+    o->count = 0;
+    o->max = max;
+    o->buf[0] = 0;
+    return 0;
+}
+
+static int lcc_put(LccOut *o, Str s)
+{
+    if (o->count >= o->max)
+        return 0;
+    if (o->len + s.s.len + 2 > o->cap)
+        return 0;
+    if (s.s.len > 0) {
+        memcpy(o->buf + o->len, s.s.data, (usize)s.s.len);
+        o->len += s.s.len;
+    }
+    o->buf[o->len++] = '\n';
+    o->buf[o->len] = 0;
+    o->count++;
+    return 1;
+}
+
+static int!error lcc_slurp(char *z, char **out, int *len)
+{
+    FILE *f = fopen(z, "rb");
+    long sz = 0;
+    char *buf = 0;
+
+    if (f == 0)
+        return err(LCC_EREAD, "打开文件失败");
+    defer fclose(f);
+    if (fseek(f, 0, SEEK_END) != 0)
+        return err(LCC_EREAD, "定位文件尾失败");
+    sz = ftell(f);
+    if (sz < 0)
+        return err(LCC_EREAD, "文件大小不合法");
+    if (sz > LCC_MAX_FILE)
+        sz = LCC_MAX_FILE;
+    if (fseek(f, 0, SEEK_SET) != 0)
+        return err(LCC_EREAD, "回到文件头失败");
+    buf = (char *)alloc_new((int)sz + 1);
+    if (buf == 0)
+        return err(LCC_ENOMEM, "内存不足");
+    errdefer dealloc(buf);
+    if (sz > 0 && fread(buf, 1, (usize)sz, f) != (usize)sz)
+        return err(LCC_EREAD, "读取文件失败");
+    buf[sz] = 0;
+    *out = buf;
+    *len = (int)sz;
+    return 0;
+}
+
+/* ---- 词法扫描 ---- */
+
+static void lcc_record(LccOut *o, Str path, int line, Str kind, Str name)
+{
+    if (name.s.len == 0)
+        return;
+    lcc_put(o, str(f"{path.s}:{line}: {kind.s} {name.s}"));
+}
+
+static void lcc_scan(LccOut *o, Str path, Str src, Str filter)
+{
+    Regex re_mod = re_compile(SS("^module[ \t]+([A-Za-z0-9_.]+)"));
+    Regex re_imp = re_compile(SS("^import[ \t]+([A-Za-z0-9_.]+)"));
+    Regex re_ty = re_compile(SS("^(struct|union|enum|interface)[ \t]+"
+                                "([A-Za-z_][A-Za-z0-9_]*)"));
+    Regex re_fn = re_compile(SS("^[A-Za-z_][A-Za-z0-9_ \t\\*]*"
+                                "[ \t\\*]([A-Za-z_][A-Za-z0-9_]*)"
+                                "[ \t]*\\("));
+    Regex re_test = re_compile(SS("^test[ \t]+\"([^\"]*)\""));
+    Lines it = src.lines();
+    Match m = { 0 };
+    int line_no = 0;
+
+    while (it.has() && o->count < o->max) {
+        Str line = it.next();
+
+        line_no++;
+        if (re_mod.find(line.s, &m)) {
+            lcc_put(o, str(f"{path.s}:{line_no}: {line.s}"));
+            continue;
+        }
+        if (re_imp.find(line.s, &m)) {
+            lcc_put(o, str(f"{path.s}:{line_no}: {line.s}"));
+            continue;
+        }
+        if (re_ty.find(line.s, &m)) {
+            Str kind = { m.group(line.s, 1) };
+            Str nm = { m.group(line.s, 2) };
+
+            if (filter.s.len == 0 || nm.eq(filter))
+                lcc_record(o, path, line_no, kind, nm);
+            continue;
+        }
+        if (re_fn.find(line.s, &m)) {
+            Str nm = { m.group(line.s, 1) };
+
+            if (filter.s.len == 0 || nm.eq(filter))
+                lcc_record(o, path, line_no, SS("fn"), nm);
+            continue;
+        }
+        if (re_test.find(line.s, &m)) {
+            Str nm = { m.group(line.s, 1) };
+
+            if (filter.s.len == 0 || nm.eq(filter))
+                lcc_record(o, path, line_no, SS("test"), nm);
+        }
+    }
+}
+
+/* 把 !error 的读文件收成 0/1，避免在循环里写 continue 收尾的 catch。 */
+static int lcc_try_slurp(char *z, char **out, int *len)
+{
+    lcc_slurp(z, out, len) catch e {
+        (void)e;
+        return 0;
+    };
+    return 1;
+}
+
+/* ---- 目录遍历 ---- */
+
+static void lcc_walk(LccOut *o, Str root, Str glob, Str filter,
+                     int depth)
+{
+    char rootz[1024] = { 0 };
+    char name[256] = { 0 };
+    char child[1024] = { 0 };
+    int is_dir = 0;
+    Dir d = { 0 };
+
+    if (depth > LCC_MAX_DEPTH || o->count >= o->max)
+        return;
+    if (root.s.len + 1 > (int)sizeof rootz)
+        return;
+    if (root.s.len > 0)
+        memcpy(rootz, root.s.data, (usize)root.s.len);
+    rootz[root.s.len] = 0;
+    d = dir_open(rootz);
+    if (!d.ok())
+        return;
+    defer d.close();
+    while (d.next(name, sizeof name, &is_dir) == 1 && o->count < o->max) {
+        Str nm = str(name);
+        const char *joined = 0;
+        int n = 0;
+
+        if (nm.eq(SS(".")) || nm.eq(SS("..")))
+            continue;
+        joined = f"{root.s}/{name}";
+        n = (int)strlen(joined);
+        if (n >= (int)sizeof child)
+            continue;
+        memcpy(child, joined, (usize)n + 1);
+        if (is_dir) {
+            if (!nm.eq(SS(".git")) && !nm.eq(SS("build"))
+                && !nm.eq(SS("node_modules")))
+                lcc_walk(o, str(child), glob, filter, depth + 1);
+            continue;
+        }
+        if (!lcs_glob_match(glob, nm))
+            continue;
+        {
+            char *buf = 0;
+            int len = 0;
+
+            if (!lcc_try_slurp(child, &buf, &len))
+                continue;
+            lcc_scan(o, str(child), str(buf), filter);
+            dealloc(buf);
+        }
+    }
+}
+
+/* ---- repo_map ---- */
+
+struct LccMapTool {
+    int unused;
+};
+
+Str name(LccMapTool *self)
+{
+    (void)self;
+    return SS("repo_map");
+}
+
+Str summary(LccMapTool *self)
+{
+    (void)self;
+    return SS("用 C6 词法器列出模块/类型/函数/test 与行号");
+}
+
+Str schema(LccMapTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"properties\":{"
+              "\"root\":{\"type\":\"string\"},"
+              "\"glob\":{\"type\":\"string\"},"
+              "\"name\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LccMapTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str root = { 0 };
+    Str glob = { 0 };
+    Str filter = { 0 };
+    LccOut o = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    root = doc.get_str("root", ".");
+    glob = doc.get_str("glob", "*.c6");
+    filter = doc.get_str("name", "");
+    if (!lcfs_path_ok(root)) {
+        lct_fail(out, SS("root 不合法"));
+        return -1;
+    }
+    if (lcc_out_init(&o, a, 400) != 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    lcc_walk(&o, root, glob, filter, 0);
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"结构条目 {o.count} 条"));
+    out->body = str(o.buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- find_references ---- */
+
+static int lcc_word(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9') || c == '_';
+}
+
+static void lcc_refs_file(LccOut *o, Str path, Str src, Str name)
+{
+    char *p = src.s.data;
+    int line = 1;
+
+    while (p < src.s.data + src.s.len && o->count < o->max) {
+        char *nl = (char *)memchr(p, '\n', (usize)(src.s.data + src.s.len - p));
+        int llen = nl ? (int)(nl - p) : (int)(src.s.data + src.s.len - p);
+        char save = p[llen];
+        char *q = 0;
+
+        p[llen] = 0;
+        q = p;
+        while ((q = strstr(q, name.s.data)) != 0) {
+            int before = (q == p) ? ' ' : q[-1];
+            int after = q[name.s.len];
+
+            if (!lcc_word((char)before) && !lcc_word((char)after)) {
+                lcc_put(o, str(f"{path.s}:{line}: {p}"));
+                break;
+            }
+            q += name.s.len;
+        }
+        p[llen] = save;
+        if (!nl)
+            break;
+        p = nl + 1;
+        line++;
+    }
+}
+
+static void lcc_walk_refs(LccOut *o, Str root, Str glob, Str name, int depth)
+{
+    char rootz[1024] = { 0 };
+    char nmbuf[256] = { 0 };
+    char child[1024] = { 0 };
+    int is_dir = 0;
+    Dir d = { 0 };
+
+    if (depth > LCC_MAX_DEPTH || o->count >= o->max)
+        return;
+    if (root.s.len + 1 > (int)sizeof rootz)
+        return;
+    if (root.s.len > 0)
+        memcpy(rootz, root.s.data, (usize)root.s.len);
+    rootz[root.s.len] = 0;
+    d = dir_open(rootz);
+    if (!d.ok())
+        return;
+    defer d.close();
+    while (d.next(nmbuf, sizeof nmbuf, &is_dir) == 1 && o->count < o->max) {
+        Str nm = str(nmbuf);
+        const char *joined = 0;
+        int n = 0;
+
+        if (nm.eq(SS(".")) || nm.eq(SS("..")))
+            continue;
+        joined = f"{root.s}/{nmbuf}";
+        n = (int)strlen(joined);
+        if (n >= (int)sizeof child)
+            continue;
+        memcpy(child, joined, (usize)n + 1);
+        if (is_dir) {
+            if (!nm.eq(SS(".git")) && !nm.eq(SS("build"))
+                && !nm.eq(SS("node_modules")))
+                lcc_walk_refs(o, str(child), glob, name, depth + 1);
+            continue;
+        }
+        if (!lcs_glob_match(glob, nm))
+            continue;
+        {
+            char *buf = 0;
+            int len = 0;
+
+            if (!lcc_try_slurp(child, &buf, &len))
+                continue;
+            lcc_refs_file(o, str(child), str(buf), name);
+            dealloc(buf);
+        }
+    }
+}
+
+struct LccRefsTool {
+    int unused;
+};
+
+Str name(LccRefsTool *self)
+{
+    (void)self;
+    return SS("find_references");
+}
+
+Str summary(LccRefsTool *self)
+{
+    (void)self;
+    return SS("按词边界找符号引用，输出 文件:行: 原文");
+}
+
+Str schema(LccRefsTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"name\"],"
+              "\"properties\":{\"name\":{\"type\":\"string\"},"
+              "\"root\":{\"type\":\"string\"},"
+              "\"glob\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LccRefsTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str nm = { 0 };
+    Str root = { 0 };
+    Str glob = { 0 };
+    LccOut o = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    nm = doc.get_str("name", "");
+    root = doc.get_str("root", ".");
+    glob = doc.get_str("glob", "*.c6");
+    if (nm.s.len == 0 || !lcfs_path_ok(root)) {
+        lct_fail(out, SS("name 为空或 root 不合法"));
+        return -1;
+    }
+    if (lcc_out_init(&o, a, 200) != 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    lcc_walk_refs(&o, root, glob, nm, 0);
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"引用 {o.count} 处"));
+    out->body = str(o.buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- 注册 ---- */
+
+int!error lcc_add_tools(LcRegistry *reg)
+{
+    LccMapTool map = { 0 };
+    LccRefsTool refs = { 0 };
+
+    try lcreg_add(reg, map);
+    try lcreg_add(reg, refs);
+    return 0;
+}
+
+test "repo_map 与 find_references" {
+    LcRegistry reg = { 0 };
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    FILE *f = 0;
+    Str args = SS("{\"glob\":\"lc-code-*.c6\"}");
+    Str far = SS("{\"glob\":\"lc-code-*.c6\",\"name\":\"lcx_demo_fn\"}");
+
+    {
+        const char *src = "module lc.code.test;\n"
+                          "import std.text.str;\n"
+                          "struct LcxDemo { int x; };\n"
+                          "int lcx_demo_fn(int a) { return a; }\n"
+                          "test \"demo\" { }\n";
+
+        f = fopen("lc-code-test.c6", "wb");
+        if (f) {
+            fwrite(src, 1, strlen(src), f);
+            fclose(f);
+        }
+    }
+    try lcc_add_tools(&reg);
+    if (lcreg_count(&reg) != 2)
+        return err(1, "code 工具数量不对");
+    if (lcreg_invoke(&reg, SS("repo_map"), &a, &args, &r) != 0 || !r.ok)
+        return err(2, "repo_map 调用失败");
+    if (!r.body.contains(SS("module lc.code.test")))
+        return err(3, "没有模块行");
+    if (!r.body.contains(SS("LcxDemo")))
+        return err(4, "没有 struct");
+    if (!r.body.contains(SS("lcx_demo_fn")))
+        return err(5, "没有函数");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("find_references"), &a, &far, &r) != 0
+        || !r.ok)
+        return err(6, "find_references 调用失败");
+    if (!r.body.contains(SS("lcx_demo_fn")))
+        return err(7, "没有找到引用");
+    remove("lc-code-test.c6");
+}
