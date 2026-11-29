@@ -61,6 +61,8 @@ static int lcag_needs_confirm(Str name)
 {
     return lcag_is_write(name) || lcag_is_check(name)
         || name.eq(SS("git_commit"))
+        || name.eq(SS("worktree_new"))
+        || name.eq(SS("worktree_merge"))
         || name.eq(SS("spawn_worker"))
         || name.eq(SS("worker_stop"));
 }

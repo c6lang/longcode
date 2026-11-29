@@ -356,6 +356,127 @@ int!error invoke(LcGitCommitTool *self, Arena *a, Str *args, LcToolResult *out)
     return 0;
 }
 
+/* ---- worktree ---- */
+
+struct LcWorktreeNewTool {
+    int unused;
+};
+
+Str name(LcWorktreeNewTool *self)
+{
+    (void)self;
+    return SS("worktree_new");
+}
+
+Str summary(LcWorktreeNewTool *self)
+{
+    (void)self;
+    return SS("git worktree add -b <branch> <path> [base]");
+}
+
+Str schema(LcWorktreeNewTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"path\","
+              "\"branch\"],\"properties\":{\"path\":{"
+              "\"type\":\"string\"},\"branch\":{\"type\":\"string\"},"
+              "\"base\":{\"type\":\"string\"}}}");
+}
+
+int!error invoke(LcWorktreeNewTool *self, Arena *a, Str *args,
+                 LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str path = { 0 };
+    Str branch = { 0 };
+    Str base = { 0 };
+    Str qp = { 0 };
+    Str qb = { 0 };
+    Str qbase = { 0 };
+    Str cmd = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return 0;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        return err(LCEX_ECALL, "参数不是合法 JSON");
+    };
+    path = doc.get_str("path", "");
+    branch = doc.get_str("branch", "");
+    base = doc.get_str("base", "");
+    if (path.s.len == 0 || branch.s.len == 0)
+        return err(LCEX_ECALL, "path/branch 不能为空");
+    qp = lcex_shquote(a, path);
+    qb = lcex_shquote(a, branch);
+    if (qp.s.len == 0 || qb.s.len == 0)
+        return err(LCEX_ECALL, "Arena 放不下参数");
+    if (base.s.len > 0) {
+        qbase = lcex_shquote(a, base);
+        if (qbase.s.len == 0)
+            return err(LCEX_ECALL, "Arena 放不下参数");
+        cmd = str(f"git worktree add -b {qb.s} {qp.s} {qbase.s}");
+    } else {
+        cmd = str(f"git worktree add -b {qb.s} {qp.s}");
+    }
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
+struct LcWorktreeMergeTool {
+    int unused;
+};
+
+Str name(LcWorktreeMergeTool *self)
+{
+    (void)self;
+    return SS("worktree_merge");
+}
+
+Str summary(LcWorktreeMergeTool *self)
+{
+    (void)self;
+    return SS("git merge --no-ff <branch> -m <message>");
+}
+
+Str schema(LcWorktreeMergeTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"branch\"],"
+              "\"properties\":{\"branch\":{\"type\":\"string\"},"
+              "\"message\":{\"type\":\"string\"}}}");
+}
+
+int!error invoke(LcWorktreeMergeTool *self, Arena *a, Str *args,
+                 LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str branch = { 0 };
+    Str msg = { 0 };
+    Str qb = { 0 };
+    Str qm = { 0 };
+    Str cmd = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return 0;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        return err(LCEX_ECALL, "参数不是合法 JSON");
+    };
+    branch = doc.get_str("branch", "");
+    if (branch.s.len == 0)
+        return err(LCEX_ECALL, "branch 不能为空");
+    msg = doc.get_str("message", "");
+    qb = lcex_shquote(a, branch);
+    qm = msg.s.len > 0 ? lcex_shquote(a, msg) : lcex_shquote(a, branch);
+    if (qb.s.len == 0 || qm.s.len == 0)
+        return err(LCEX_ECALL, "Arena 放不下参数");
+    cmd = str(f"git merge --no-ff {qb.s} -m {qm.s}");
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
 /* ---- 注册 ---- */
 
 int!error lcex_add_tools(LcRegistry *reg)
@@ -366,6 +487,8 @@ int!error lcex_add_tools(LcRegistry *reg)
     LcGitStatusTool status = { 0 };
     LcGitDiffTool diff = { 0 };
     LcGitCommitTool commit = { 0 };
+    LcWorktreeNewTool wt_new = { 0 };
+    LcWorktreeMergeTool wt_merge = { 0 };
 
     try lcreg_add(reg, run);
     try lcreg_add(reg, build);
@@ -373,6 +496,8 @@ int!error lcex_add_tools(LcRegistry *reg)
     try lcreg_add(reg, status);
     try lcreg_add(reg, diff);
     try lcreg_add(reg, commit);
+    try lcreg_add(reg, wt_new);
+    try lcreg_add(reg, wt_merge);
     return 0;
 }
 
@@ -385,8 +510,11 @@ test "run 捕获输出与退出码" {
     Str bad = SS("{\"cmd\":\"exit 3\"}");
 
     try lcex_add_tools(&reg);
-    if (lcreg_count(&reg) != 6)
+    if (lcreg_count(&reg) != 8)
         return err(1, "exec 工具数量不对");
+    if (try lct_invoke_should_fail(&reg, SS("worktree_new"), &a,
+                                   &(Str){ { (char *)"{}", 2 } }) != 0)
+        return err(6, "worktree_new 缺参数应该被拒绝");
     try lcreg_invoke(&reg, SS("run"), &a, &ok, &r);
     if (!r.ok)
         return err(2, "echo 应该成功");

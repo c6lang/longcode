@@ -9,7 +9,7 @@
 
 ## 状态
 
-0.1.0：CLI、配置、27 个工具、mock 与 OpenAI 兼容 HTTP 模型客户端、
+0.1.0：CLI、配置、29 个工具、mock 与 OpenAI 兼容 HTTP 模型客户端、
 自主回合循环、确认闸门、JSONL 会话日志、C6 async TUI v0 已经落地；
 headless 垂直切片与 HTTP/代理均端到端跑通。HTTPS/CONNECT 传输待做。
 

@@ -101,7 +101,7 @@ interface Tool {
 | `build` / `test` | 识别 c6c/Make/CMake/Cargo/npm 后跑对应命令 |
 | `git_status` / `git_diff` | 提交前审阅 |
 | `git_commit` | 只提交本任务路径；带证据 |
-| `worktree_new` / `worktree_merge` | 隔离执行（P3） |
+| `worktree_new` / `worktree_merge` | 隔离执行（已接） |
 | `plan_write` / `todo_write` | 长目标台账 |
 | `memory_add` / `memory_search` | 项目记忆（P3） |
 | `ask_user` | 澄清/确认（discuss 阶段的主要工具） |
