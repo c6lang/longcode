@@ -1,0 +1,145 @@
+/* lc/tui —— 异步控制台（v0）。
+ *
+ * 一个 `async` 循环：画面板 → `await c6_io(0, EV_READ)` 等按键 → 处理。
+ * 现在支持 r（跑一轮 mock agent）、q（退出）。面板直接看 lc.state /
+ * lc.verify / lc.monitor / lc.session 的实时状态，不另建一份 UI 状态。
+ */
+module lc.tui;
+
+#include <stdio.h>
+#include <unistd.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+import std.async.aio;
+import lc.cfg;
+import lc.llm;
+import lc.agent;
+import lc.state;
+import lc.verify;
+import lc.monitor;
+import lc.session;
+
+struct LcTui {
+    LcAgent *ag;
+    LcConfig *cfg;
+    Str task;
+    Str last;
+    int quit;
+};
+
+static void lctui_line(FILE *out, Str label, Str value)
+{
+    fprintf(out, "  %-8.*s %.*s\n", label.s.len, label.s.data,
+            value.s.len, value.s.data);
+}
+
+void lctui_draw(LcTui *t, FILE *out)
+{
+    LcAgent *ag = t->ag;
+    int i = 0;
+
+    fprintf(out, "\033[2J\033[H");
+    fprintf(out, "longcode  自主编程控制台\n");
+    fprintf(out, "────────────────────────────────────────\n");
+    lctui_line(out, SS("任务"), t->task);
+    lctui_line(out, SS("模型"),
+               (Str){ (char[:]){ t->cfg->model.s.data,
+                                 t->cfg->model.s.len } });
+    lctui_line(out, SS("供应商"), t->cfg->provider);
+    lctui_line(out, SS("计划"),
+               ag->st->plan.s.len > 0 ? ag->st->plan
+                                      : SS("（还没写）"));
+    lctui_line(out, SS("证据"),
+               lcv_ready(ag->v) ? SS("齐全") : SS("缺验收证据"));
+    fprintf(out, "  待办 %d 条：\n", ag->st->ntodos);
+    for (i = 0; i < ag->st->ntodos; i++) {
+        Str st = lcst_status_name(ag->st->todos[i].status);
+
+        fprintf(out, "    [%c] %.*s\n",
+                st.eq(SS("done")) ? 'x' : (st.eq(SS("doing")) ? '>' : ' '),
+                ag->st->todos[i].text.s.len, ag->st->todos[i].text.s.data);
+    }
+    fprintf(out, "  worker %d 个，会话事件 %d 条\n",
+            ag->mon->n, ag->sess->seq);
+    if (t->last.s.len > 0)
+        lctui_line(out, SS("最近"), t->last);
+    fprintf(out, "────────────────────────────────────────\n");
+    fprintf(out, "  r 跑一轮   q 退出\n");
+}
+
+async int lctui_loop(void *vp)
+{
+    LcTui *t = (LcTui *)vp;
+    char c = 0;
+
+    while (!t->quit) {
+        lctui_draw(t, stdout);
+        fflush(stdout);
+        if (await c6_io(0, C6_CO_EV_READ) <= 0)
+            break;
+        if (read(0, &c, 1) != 1)
+            break;
+        if (c == 'q' || c == 'Q') {
+            t->quit = 1;
+            break;
+        }
+        if (c == 'r' || c == 'R') {
+            lcagent_run(t->ag) catch e {
+                t->last = e.msg;
+                goto drawn;
+            };
+            t->last = SS("一轮结束");
+        }
+drawn:
+        ;
+    }
+    return 0;
+}
+
+test "面板包含任务与证据状态" {
+    LcRegistry reg = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    LcLlm llm = { 0 };
+    LcSession sess = { 0 };
+    LcAgent ag = { 0 };
+    LcTui t = { 0 };
+    LcConfig c = lcfg_literal();
+    char buf[1024] = { 0 };
+    char path[128] = { 0 };
+    FILE *f = 0;
+    int n = 0;
+
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcllm_init(&llm, &c);
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    t.ag = &ag;
+    t.cfg = &c;
+    t.task = SS("写个证明");
+    snprintf(path, sizeof path, "/tmp/lctui-%d.txt", (int)getpid());
+    f = fopen(path, "w+b");
+    if (f == 0)
+        return err(1, "开临时文件失败");
+    lctui_draw(&t, f);
+    fseek(f, 0, SEEK_SET);
+    n = (int)fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    (void)remove(path);
+    if (n <= 0)
+        return err(2, "面板没输出");
+    if (!str(buf).contains(SS("自主编程控制台")))
+        return err(3, "面板缺标题");
+    if (!str(buf).contains(SS("写个证明")))
+        return err(4, "面板缺任务");
+}

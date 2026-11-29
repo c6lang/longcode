@@ -25,6 +25,7 @@ import lc.verify;
 import lc.monitor;
 import lc.agent;
 import lc.llm;
+import lc.tui;
 import lc.session;
 import lc.tools.plan;
 import lc.tools.memory;
@@ -127,9 +128,44 @@ task_logged:
 
 static int lcapp_tui(LcConfig *c)
 {
-    printf("%s\n", f"longcode: TUI 尚未接通（按 ctrl-c 退出）");
-    (void)c;
-    return 3;
+    static LcRegistry reg;
+    static LcState st;
+    static LcVerify v;
+    static LcMonitor mon;
+    static LcLlm llm;
+    static LcSession sess;
+    static LcAgent ag;
+    static LcTui tui;
+    static u8 buf[262144];
+    Arena a = arena_make(buf, sizeof buf);
+
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcapp_register_tools(&reg, &st, &v, &mon) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    lcllm_init(&llm, c);
+    lcsess_open(&sess, c->workspace) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    ag.a = &a;
+    ag.max_steps = c->max_steps;
+    tui.ag = &ag;
+    tui.cfg = c;
+    tui.task = c->task;
+    co lctui_loop(&tui);
+    __c6_co_run();
+    lcsess_close(&sess);
+    return 0;
 }
 
 int lcapp_run(int mode, LcConfig *c)

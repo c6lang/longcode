@@ -8,6 +8,7 @@ sources:
   - src/lc/cfg.c6
   - src/lc/provider.c6
   - src/lc/agent.c6
+  - src/lc/tui.c6
   - src/lc/llm.c6
   - src/lc/session.c6
   - src/lc/cli.c6
