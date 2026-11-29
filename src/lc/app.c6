@@ -88,6 +88,7 @@ static int lcapp_headless(LcConfig *c)
     static LcAgent ag;
     static u8 buf[262144];
     Arena a = arena_make(buf, sizeof buf);
+    Str task = { 0 };
     int rc = 0;
 
     lcst_init(&st);
@@ -103,12 +104,23 @@ static int lcapp_headless(LcConfig *c)
         fprintf(stderr, "%s\n", f"longcode: {e.msg}");
         return 2;
     };
+    if (c->resume) {
+        lcsess_load(&sess, &st) catch e {
+            fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+            return 2;
+        };
+        lcsess_resync(&sess) catch e {
+            (void)e;
+            goto recovered;
+        };
+    }
     lcsess_recover(&sess, &st) catch e {
         (void)e;
         goto recovered;
     };
 recovered:
-    lcsess_event(&sess, SS("task"), c->task) catch e {
+    task = c->task.s.len > 0 ? c->task : st.goal;
+    lcsess_event(&sess, SS("task"), task) catch e {
         (void)e;
         goto task_logged;
     };
@@ -172,6 +184,17 @@ static int lcapp_tui(LcConfig *c)
         fprintf(stderr, "%s\n", f"longcode: {e.msg}");
         return 2;
     };
+    if (c->resume) {
+        lcsess_load(&sess, &st) catch e {
+            fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+            return 2;
+        };
+        lcsess_resync(&sess) catch e {
+            (void)e;
+            goto tui_ready;
+        };
+    }
+tui_ready:
     ag.reg = &reg;
     ag.st = &st;
     ag.v = &v;
@@ -186,6 +209,7 @@ static int lcapp_tui(LcConfig *c)
     tui.cfg = c;
     tui.in_fd = 0;
     tui.out_fd = 1;
+    tui.seed_goal = c->resume ? st.goal : SS("");
     co lctui_loop(&tui);
     __c6_co_run();
     lctui_finish(&tui);

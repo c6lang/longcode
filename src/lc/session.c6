@@ -32,6 +32,7 @@ enum Error {
     LCSESS_EOPEN = 1,      /* 日志/目录打不开 */
     LCSESS_EWRITE = 2,     /* 写日志失败 */
     LCSESS_ESTATE = 3,     /* 状态快照写失败/放不下 */
+    LCSESS_EPARSE = 4,     /* 恢复时快照不是合法状态 */
 };
 
 #define LCSESS_DIR   ".longcode"
@@ -207,6 +208,54 @@ int!error lcsess_recover(LcSession *s, LcState *st)
     fclose(f);
     if (found)
         try lcst_set_goal(st, str(detail));
+    return 0;
+}
+
+/* 从 state.json 恢复目标、追问与待办；只恢复上下文，不重放执行。 */
+int!error lcsess_load(LcSession *s, LcState *st)
+{
+    char path[LCSESS_PATH] = { 0 };
+    char text[LCSESS_STATE_MAX] = { 0 };
+    static u8 abuf[LCSESS_STATE_MAX];
+    Arena a = arena_make(abuf, sizeof abuf);
+    Json doc = { 0 };
+    Json *todos = 0;
+    Str goal = { 0 };
+    Str ask = { 0 };
+    FILE *f = 0;
+    int n = 0;
+    int i = 0;
+
+    if (s == 0 || st == 0)
+        return err(LCSESS_EOPEN, "会话/状态为空");
+    if (!lcsess_state_path(s, path, (int)sizeof path))
+        return err(LCSESS_EOPEN, "会话没有状态快照路径");
+    f = fopen(path, "rb");
+    if (f == 0)
+        return err(LCSESS_EOPEN, "没有可恢复的 state.json");
+    n = (int)fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    if (n <= 0)
+        return err(LCSESS_EPARSE, "状态快照是空的");
+    doc = try json_parse(&a, str(text));
+    goal = doc.get_str("goal", "");
+    ask = doc.get_str("ask", "");
+    if (goal.s.len == 0)
+        return err(LCSESS_EPARSE, "状态快照没有目标");
+    try lcst_set_goal(st, goal);
+    lcst_clear_todos(st);
+    if (ask.s.len > 0)
+        try lcst_set_question(st, ask);
+    todos = doc.get("todos");
+    for (i = 0; todos != 0 && i < todos->count()
+             && i < LC_STATE_MAX_TODOS; i++) {
+        Json *item = todos->at(i);
+
+        if (item == 0)
+            continue;
+        try lcst_add_todo(st, item->get_str("text", ""),
+                          lcst_status_of(item->get_str("status", "pending")));
+    }
     return 0;
 }
 
@@ -551,6 +600,47 @@ test "状态快照：JSON 可解析、事件环按序、原子替换" {
     snprintf(path, sizeof path, "%s/%s/%s", dir, LCSESS_DIR, LCSESS_FILE);
     (void)remove(path);
     snprintf(path, sizeof path, "%s/%s", dir, LCSESS_DIR);
+    (void)rmdir(path);
+    (void)rmdir(dir);
+}
+
+test "从状态快照恢复目标与待办" {
+    char dir[128] = { 0 };
+    char path[LCSESS_PATH] = { 0 };
+    LcSession s = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    LcState back = { 0 };
+
+    snprintf(dir, sizeof dir, "/tmp/lcresume-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    try lcsess_open(&s, str(dir));
+    try lcst_set_goal(&st, SS("恢复的任务"));
+    try lcst_set_question(&st, SS("验收命令？"));
+    try lcst_add_todo(&st, SS("读代码"), TODO_DOING);
+    try lcst_add_todo(&st, SS("跑测试"), TODO_PENDING);
+    try lcsess_state(&s, &st, &v, &mon);
+
+    lcst_init(&back);
+    try lcsess_load(&s, &back);
+    if (!back.goal.eq(SS("恢复的任务")))
+        return err(1, "恢复的目标不对");
+    if (!back.question.eq(SS("验收命令？")))
+        return err(2, "恢复的追问不对");
+    if (back.ntodos != 2)
+        return err(3, "恢复的待办数量不对");
+    if (back.todos[0].status != TODO_DOING)
+        return err(4, "恢复的待办状态不对");
+    lcsess_close(&s);
+    snprintf(path, sizeof path, "%s/.longcode/state.json", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode/session.jsonl", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode", dir);
     (void)rmdir(path);
     (void)rmdir(dir);
 }

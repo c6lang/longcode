@@ -147,6 +147,37 @@ def run_pty_two_tasks():
     return work, buf, rc
 
 
+def run_pty_resume(goal):
+    """先落一份 state.json，再用 --resume 启动 TUI。"""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                struct.pack("HHHH", 12, 50, 0, 0))
+    work = tempfile.mkdtemp(prefix="lc-tui-resume-")
+    os.mkdir(os.path.join(work, ".longcode"))
+    state = {"goal": goal, "ask": "", "todos": [], "events": [],
+             "workers": [], "evidence": 0}
+    with open(os.path.join(work, ".longcode", "state.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    env = dict(os.environ, NO_COLOR="1", TERM="xterm-256color")
+    proc = subprocess.Popen([BIN, "--resume"], cwd=work, env=env,
+                            stdin=slave, stdout=slave, stderr=slave,
+                            close_fds=True)
+    os.close(slave)
+    buf = read_for(master, 1.0)
+    os.write(master, b"\x1b")
+    buf += read_for(master, 0.2)
+    os.write(master, b"q")
+    buf += read_for(master, 0.5)
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    os.close(master)
+    return work, buf, rc
+
+
 def main():
     if not os.path.isfile(BIN):
         print("缺少", BIN, "（先 make build）", file=sys.stderr)
@@ -254,9 +285,16 @@ def main():
     check("行模式也写状态快照",
           os.path.isfile(os.path.join(ttyless, ".longcode", "state.json")))
 
+    resume_work, resume_buf, resume_rc = run_pty_resume("恢复的任务")
+    resume_text = plain(resume_buf)
+    check("--resume 预填上次目标",
+          resume_rc == 0 and "恢复的任务" in resume_text,
+          "rc=%d text=%r" % (resume_rc, resume_text[-300:]))
+
     shutil.rmtree(work, ignore_errors=True)
     shutil.rmtree(two_work, ignore_errors=True)
     shutil.rmtree(ttyless, ignore_errors=True)
+    shutil.rmtree(resume_work, ignore_errors=True)
     bad = checks.count(False)
     print("%d check(s), %d failure(s)" % (len(checks), bad))
     return 1 if bad else 0

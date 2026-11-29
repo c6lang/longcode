@@ -29,12 +29,13 @@ enum Error {
 int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
                      int *action)
 {
-    ArgSpec specs[5] = {
+    ArgSpec specs[6] = {
         { { S("--version") }, 0, 0 },
         { { S("--headless") }, 0, 0 },
         { { S("--demo") }, 0, 0 },
         { { S("--provider") }, 0, 1 },
         { { S("--yes") }, 0, 0 },
+        { { S("--resume") }, 0, 0 },
     };
     Args a = args_open(argc, argv);
     Arg arg = { 0 };
@@ -42,7 +43,7 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
     lcfg_defaults(c);
     try lcfg_from_env(c);
 
-    while (a.next(specs, 5, &arg) == 1) {
+    while (a.next(specs, 6, &arg) == 1) {
         if (arg.kind == ARG_POSITIONAL) {
             c->task = arg.name;
             continue;
@@ -58,13 +59,15 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
             c->provider = arg.value;
         } else if (arg.spec == 4) {
             c->yes = 1;
+        } else if (arg.spec == 5) {
+            c->resume = 1;
         }
     }
     if (a.err != ARG_OK)
         return err(EUSAGE, "参数解析失败（--headless / --demo / --version）");
     if (*action == LC_ACTION_RUN && *mode == LC_MODE_HEADLESS
-        && c->task.s.len == 0)
-        return err(EMISSING_TASK, "headless 需要一条需求");
+        && !c->resume && c->task.s.len == 0)
+        return err(EMISSING_TASK, "headless 需要一条需求或 --resume");
     return 0;
 }
 
@@ -76,6 +79,7 @@ int lcli_usage(void)
     fprintf(stderr, "%s\n", f"  --demo      打印配置与工具，不联网");
     fprintf(stderr, "%s\n", f"  --provider  选 longcode.yaml 里的供应商");
     fprintf(stderr, "%s\n", f"  --yes       已确认计划（headless 必需）");
+    fprintf(stderr, "%s\n", f"  --resume    从上次 state.json 恢复任务");
     return 2;
 }
 
@@ -100,6 +104,22 @@ test "位置参数进 task" {
         return err(1, "--headless 没切到 headless");
     if (!c.task.eq(SS("修复登录页")))
         return err(2, "位置参数没进 task");
+}
+
+test "--resume 允许 headless 不带需求" {
+    LcConfig c = { 0 };
+    int mode = LC_MODE_TUI;
+    int action = LC_ACTION_RUN;
+    char *argv[3] = { "longcode", "--headless", "--resume" };
+
+    lcfg_defaults(&c);
+    try lcli_parse(&c, 3, argv, &mode, &action);
+    if (c.resume != 1)
+        return err(1, "--resume 没进配置");
+    if (mode != LC_MODE_HEADLESS)
+        return err(2, "--resume 不该改运行形态");
+    if (c.task.s.len != 0)
+        return err(3, "恢复模式不该凭空造需求");
 }
 
 test "headless 缺需求是错误" {

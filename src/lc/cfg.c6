@@ -35,6 +35,7 @@ struct LcConfig {
     int headless;     /* 1 = 非交互 */
     int allow_shell;  /* 1 = 允许跑 shell 工具 */
     int yes;          /* 1 = 已确认计划，可以开工 */
+    int resume;       /* 1 = 从 .longcode/state.json 恢复任务 */
 };
 
 #define LCFG_DEFAULT_BASE_URL "http://127.0.0.1:11434/v1"
@@ -55,6 +56,7 @@ void lcfg_defaults(LcConfig *c)
     c->headless = 0;
     c->allow_shell = 1;
     c->yes = 0;
+    c->resume = 0;
 }
 
 /* 取环境变量；空串按「没设」处理。 */

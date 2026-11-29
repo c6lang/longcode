@@ -56,6 +56,7 @@ import lc.tui.view;
 struct LcTui {
     LcAgent *ag;
     LcConfig *cfg;
+    Str seed_goal;      /* --resume 时预填输入行，setup 后生效 */
     int in_fd;
     int out_fd;
     LcTerm term;
@@ -89,6 +90,15 @@ static void lctui_tip(LcTui *t, Str s)
 {
     lcview_set_tip(&t->view, s);
     (void)t;
+}
+
+/* --resume：把上次目标预填进输入行，直接回车就能接着讨论。 */
+void lctui_seed(LcTui *t, Str goal)
+{
+    if (t == 0 || goal.s.len == 0)
+        return;
+    (void)lced_insert_str(&t->edit, goal);
+    lctui_tip(t, SS("已恢复上次任务，回车继续讨论"));
 }
 
 static void lctui_close_fd(int *fd)
@@ -678,6 +688,7 @@ static int lctui_setup(LcTui *t)
     lctm_init(&t->model);
     lck_init(&t->keys);
     lced_init(&t->edit);
+    lctui_seed(t, t->seed_goal);
     (void)lcterm_title(&t->term, SS("longcode · 任务控制台"));
     if (t->ag != 0)
         t->confirmed = t->ag->confirmed;
