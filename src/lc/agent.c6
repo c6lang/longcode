@@ -12,9 +12,11 @@
  */
 module lc.agent;
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "lc/str.h"
@@ -39,6 +41,7 @@ enum Error {
     LCAGENT_ECONFIRM = 3,   /* 未确认，拒绝执行/写入 */
     LCAGENT_EASK = 4,       /* 非交互模式需要用户回答 */
     LCAGENT_EQUIT = 5,      /* 用户从控制管道取消 */
+    LCAGENT_EWORKER = 6,    /* 监工派的子代理失败 */
 };
 
 struct LcAgent {
@@ -117,18 +120,6 @@ static int lcag_poll_ctl(LcAgent *ag)
     return ag->quit;
 }
 
-/* 确认闸门上等父进程按 y：100ms 一轮，退出/取消都返回 0。 */
-static int lcag_wait_confirm(LcAgent *ag)
-{
-    while (ag && !ag->confirmed && !ag->quit) {
-        if (ag->ctl_fd <= 0)
-            return 0;
-        (void)wait_readable(ag->ctl_fd, 100);
-        (void)lcag_poll_ctl(ag);
-    }
-    return ag != 0 && ag->confirmed && !ag->quit;
-}
-
 static void lcag_log(LcAgent *ag, Str kind, Str detail)
 {
     lcsess_event(ag->sess, kind, detail) catch e {
@@ -137,10 +128,73 @@ static void lcag_log(LcAgent *ag, Str kind, Str detail)
     };
 }
 
+/* TUI 的用户消息是一条 <=4000 字节、带换行的原子管道写入。 */
+static int!error lcag_read_user(int timeout, char *buf, int cap, Str *out)
+{
+    int n = 0;
+
+    if (wait_readable(0, timeout) == 0)
+        return 0;
+    n = (int)read(0, buf, (size_t)(cap - 1));
+    if (n <= 0)
+        return err(LCAGENT_EASK, "用户输入管道已关闭");
+    if (n == cap - 1 && buf[n - 1] != '\n')
+        return err(LCAGENT_EASK, "用户消息太长");
+    buf[n] = 0;
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+        n--;
+    *out = (Str){ (char[:]){ buf, n } };
+    return 1;
+}
+
+/* 收到补充后让模型在下个回合看到；日志只由子进程追加。 */
+static int!error lcag_take_user(LcAgent *ag, int timeout, Str kind,
+                                int *got)
+{
+    char line[4002] = { 0 };
+    Str msg = { 0 };
+    int n = try lcag_read_user(timeout, line, (int)sizeof line, &msg);
+
+    *got = 0;
+    if (n == 0)
+        return 0;
+    try lcst_set_answer(ag->st, msg);
+    if (kind.eq(SS("user")))
+        ag->llm->user_dirty = 1;
+    lcag_log(ag, kind, msg);
+    lcag_snapshot(ag);
+    *got = 1;
+    return 0;
+}
+
+/* 等 y 时也等补充；revised=1 表示先讨论，不执行被挡住的写操作。 */
+static int!error lcag_wait_confirm(LcAgent *ag, int *revised)
+{
+    *revised = 0;
+    while (ag && !ag->confirmed && !ag->quit) {
+        PollSet ps = { 0 };
+
+        if (ag->ctl_fd <= 0)
+            return 0;
+        (void)ps.init();
+        (void)ps.add(ag->ctl_fd, EVENT_READ | EVENT_HUP);
+        (void)ps.add(0, EVENT_READ | EVENT_HUP);
+        (void)ps.wait(100);
+        (void)lcag_poll_ctl(ag);
+        if (ag->quit)
+            break;
+        if (ps.is_ready(1)) {
+            try lcag_take_user(ag, 0, SS("user"), revised);
+            if (*revised)
+                return 0;
+        }
+    }
+    return ag != 0 && ag->confirmed && !ag->quit;
+}
+
 static int!error lcag_ask(LcAgent *ag, Str q)
 {
-    char line[512] = { 0 };
-    int n = 0;
+    int got = 0;
 
     if (ag == 0 || ag->st == 0)
         return err(LCAGENT_EASK, "agent 状态为空");
@@ -152,20 +206,34 @@ static int!error lcag_ask(LcAgent *ag, Str q)
         printf("\n%.*s\n> ", q.s.len, q.s.data);
         fflush(stdout);
     }
-    if (fgets(line, sizeof line, stdin) == 0) {
-        lcst_clear_question(ag->st);
-        lcag_snapshot(ag);
-        return err(LCAGENT_EASK, "没有读到用户回答");
+    while (!got) {
+        int timeout = ag->ctl_fd > 0 ? 100 : -1;
+
+        if (ag->ctl_fd > 0 && lcag_poll_ctl(ag))
+            return err(LCAGENT_EQUIT, "用户取消");
+        lcag_take_user(ag, timeout, SS("answer"), &got) catch e {
+            lcst_clear_question(ag->st);
+            lcag_snapshot(ag);
+            return err(LCAGENT_EASK, e.msg);
+        };
     }
-    n = (int)strlen(line);
-    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-        line[--n] = 0;
-    try lcst_set_answer(ag->st, str(line));
     lcst_clear_question(ag->st);
-    lcag_log(ag, SS("answer"), str(line));
     lcag_snapshot(ag);
     return 0;
 }
+
+/* 回合边界的补充消息：只取已经完整到达的一行，不阻塞模型调用。 */
+static int!error lcag_poll_user(LcAgent *ag)
+{
+    int got = 0;
+
+    if (ag == 0 || !ag->interactive || ag->ctl_fd <= 0
+        || wait_readable(0, 0) != 1)
+        return 0;
+    return lcag_take_user(ag, 0, SS("user"), &got);
+}
+
+static int!error lcag_spawn_worker(LcAgent *ag);
 
 int!error lcagent_run(LcAgent *ag)
 {
@@ -183,28 +251,46 @@ int!error lcagent_run(LcAgent *ag)
             lcag_snapshot(ag);
             return err(LCAGENT_EQUIT, "用户取消");
         }
+        try lcag_poll_user(ag);
         lcllm_next(ag->llm, ag->st, ag->a, &call) catch e {
             lcag_snapshot(ag);
             if (e.id == LLLM_EDONE)
                 return 0;
             return err(e.id, e.msg);
         };
+        if (ag->llm->role == LLLM_SUPERVISOR
+            && lcag_needs_confirm(call.name)
+            && !call.name.eq(SS("spawn_worker")))
+            return err(LCAGENT_ECONFIRM,
+                       "监工只讨论；确认后请派子代理执行");
         if (!ag->confirmed && lcag_needs_confirm(call.name)) {
+            int revised = 0;
+            int confirmed = 0;
+
             lcag_log(ag, SS("blocked"), call.name);
-            ag->a->reset();
             lcag_snapshot(ag);
             if (ag->interactive && ag->ctl_fd > 0) {
-                if (!lcag_wait_confirm(ag)) {
+                confirmed = try lcag_wait_confirm(ag, &revised);
+                if (revised) {
+                    lcllm_retry_pending(ag->llm);
+                    ag->a->reset();
+                    continue;
+                }
+                if (!confirmed) {
                     lcag_snapshot(ag);
                     return err(LCAGENT_EQUIT, "用户取消");
                 }
                 lcag_log(ag, SS("confirmed"), SS("计划已确认"));
                 lcag_snapshot(ag);
-                continue;
+                /* 确认后执行当前调用，不能跳过被挡住的 write_file。 */
+            } else {
+                return err(LCAGENT_ECONFIRM,
+                           "计划待确认：加 --yes 或按 y 后才能写入/执行");
             }
-            return err(LCAGENT_ECONFIRM,
-                       "计划待确认：加 --yes 或按 y 后才能写入/执行");
         }
+        if (ag->llm->role == LLLM_SUPERVISOR
+            && call.name.eq(SS("spawn_worker")))
+            return try lcag_spawn_worker(ag);
         lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
             lcag_log(ag, SS("tool_error"), e.msg);
             ag->a->reset();
@@ -235,12 +321,62 @@ int!error lcagent_run(LcAgent *ag)
             lcv_change(ag->v);
         if (r.ok && lcag_is_check(call.name))
             lcv_note(ag->v, call.name, 0);
-        lcag_log(ag, call.name, r.summary);
+        if (call.name.eq(SS("monitor_msg")))
+            lcag_log(ag, SS("monitor"), r.summary);
+        else
+            lcag_log(ag, call.name, r.summary);
         lcag_snapshot(ag);
         ag->a->reset();
     }
     lcag_snapshot(ag);
     return err(LCAGENT_ESTEP, "步数用尽仍未完成");
+}
+
+/* 父进程只等子代理一个结果；细节已由子代理写进 state.json。 */
+static int!error lcag_wait_worker(pid_t pid)
+{
+    int status = 0;
+
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return err(LCAGENT_EWORKER, "等待子代理失败");
+    }
+    if (!WIFEXITED(status))
+        return err(LCAGENT_EWORKER, "子代理被信号终止");
+    if (WEXITSTATUS(status) != 0)
+        return err(LCAGENT_EWORKER, "子代理失败");
+    return 0;
+}
+
+/* 用户按 y 之后，监工 fork 一个子代理并把执行权交给它。会话日志由两边
+ * 按顺序追加：监工在 fork 前已经停止写，子代理跑完后监工直接退出，父进程
+ * 最后看到的 state.json 就是子代理写的，不会被子代理之后的重写盖掉。 */
+static int!error lcag_spawn_worker(LcAgent *ag)
+{
+    pid_t pid = 0;
+    int rc = 0;
+
+    if (ag == 0 || ag->llm == 0 || ag->a == 0)
+        return err(LCAGENT_EINIT, "子代理初始化不完整");
+    pid = fork();
+    if (pid < 0)
+        return err(LCAGENT_EWORKER, "fork 子代理失败");
+    if (pid == 0) {
+        ag->confirmed = 1;
+        ag->interactive = 0;
+        ag->ctl_fd = -1;
+        ag->quit = 0;
+        ag->a->reset();
+        lcllm_begin_worker(ag->llm);
+        lcagent_run(ag) catch e {
+            rc = e.id;
+            goto child_done;
+        };
+        rc = 0;
+child_done:
+        _exit(rc);
+    }
+    return try lcag_wait_worker(pid);
 }
 
 test "mock 垂直切片：写文件、验收、done" {

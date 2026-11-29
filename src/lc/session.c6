@@ -13,6 +13,7 @@
 module lc.session;
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -114,6 +115,38 @@ mkdir_done:
     s->f = fopen(s->path, "ab");
     if (s->f == 0)
         return err(LCSESS_EOPEN, "会话日志打不开");
+    return 0;
+}
+
+/* 子进程和父进程共享同一个日志文件描述符。父进程不写日志，但每开新任务
+ * 前要追平子进程已经用掉的序号，否则下一个 fork 会从旧序号重号。 */
+int!error lcsess_resync(LcSession *s)
+{
+    char line[2048] = { 0 };
+    FILE *f = 0;
+    int last = -1;
+
+    if (s == 0 || s->path[0] == 0)
+        return err(LCSESS_EOPEN, "会话路径为空");
+    f = fopen(s->path, "rb");
+    if (f == 0)
+        return 0;
+    while (fgets(line, sizeof line, f) != 0) {
+        char *p = strstr(line, "\"seq\":");
+        char *end = 0;
+        long v = 0;
+
+        if (p == 0)
+            continue;
+        p += 6;
+        v = strtol(p, &end, 10);
+        if (end != p && v >= 0 && v < 1000000000L)
+            last = (int)v;
+    }
+    fclose(f);
+    s->seq = last + 1;
+    s->ring_start = 0;
+    s->ring_n = 0;
     return 0;
 }
 
@@ -424,6 +457,9 @@ test "追加事件并恢复最后一次任务" {
         try lcsess_recover(&s, &st);
         if (!st.goal.eq(SS("恢复这条任务")))
             return err(10, "会话恢复的 goal 不对");
+        try lcsess_resync(&s);
+        if (s.seq != 3)
+            return err(11, "父进程重开任务时序号没有追平");
     }
     lcsess_close(&s);
 

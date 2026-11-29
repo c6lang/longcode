@@ -95,8 +95,56 @@ def run_pty(args, keys, rows=12, cols=40, wait_done=8.0):
 
 def load_state(work):
     path = os.path.join(work, ".longcode", "state.json")
+    if not os.path.isfile(path):
+        return {}, path
     with open(path, "rb") as f:
         return json.load(f), path
+
+
+def wait_state(work, goal, seconds=8.0):
+    """等某个目标的 worker 把 done 写进快照，超时返回空字典。"""
+    end = time.time() + seconds
+    while time.time() < end:
+        state, _ = load_state(work)
+        kinds = [e.get("kind") for e in state.get("events", [])]
+        if state.get("goal") == goal and "done" in kinds:
+            return state
+        time.sleep(0.1)
+    return {}
+
+
+def run_pty_two_tasks():
+    """同一个控制台里连续跑两轮，检查父进程追平日志序号。"""
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                struct.pack("HHHH", 14, 50, 0, 0))
+    work = tempfile.mkdtemp(prefix="lc-tui-two-")
+    env = dict(os.environ, NO_COLOR="1", TERM="xterm-256color")
+    proc = subprocess.Popen([BIN], cwd=work, env=env,
+                            stdin=slave, stdout=slave, stderr=slave,
+                            close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def send(data):
+        nonlocal buf
+        os.write(master, data)
+        buf += read_for(master, 0.8)
+
+    for goal in ("第一任务", "第二任务"):
+        send(goal.encode("utf-8"))
+        send(b"\r")
+        send(b"y")
+        wait_state(work, goal)
+    os.write(master, b"q")
+    buf += read_for(master, 0.5)
+    try:
+        rc = proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    os.close(master)
+    return work, buf, rc
 
 
 def main():
@@ -138,6 +186,50 @@ def main():
         lines = [ln for ln in f.read().splitlines() if ln.strip()]
     check("会话日志行数", len(lines) >= 6, str(len(lines)))
 
+    # 讨论形态：未确认也能提需求；等待确认时还能补充，而不是被
+    # 「先按 y」挡在门外。确认之前的任何写文件都属于越权。
+    chat_work, chat_buf, chat_rc = run_pty(
+        [],
+        keys=[
+            (0.5, "修复登录页".encode("utf-8")),
+            (0.1, b"\r"),
+            (1.2, "验收用 make test".encode("utf-8")),
+            (0.1, b"\r"),
+            (1.2, b"y"),
+            (0.2, None),
+        ],
+    )
+    chat_text = plain(chat_buf)
+    check("未确认也能向监工提需求", "先按 y 确认计划" not in chat_text
+          and "监工：已收到需求" in chat_text, chat_text[-500:])
+    check("等待确认时能继续补充", "监工：收到补充" in chat_text
+          and "验收用 make test" in chat_text, chat_text[-500:])
+    check("讨论后确认并完成", chat_rc == 0 and "已完成" in chat_text,
+          "rc=%d" % chat_rc)
+    chat_state, _ = load_state(chat_work)
+    chat_kinds = [e.get("kind") for e in chat_state.get("events", [])]
+    check("确认前没有写文件", "confirmed" in chat_kinds
+          and "write_file" in chat_kinds
+          and chat_kinds.index("confirmed") < chat_kinds.index("write_file"),
+          repr(chat_kinds))
+
+    # 连续两个需求：父进程不写日志，但要追平子进程用掉的序号。
+    two_work, two_buf, two_rc = run_pty_two_tasks()
+    two_state, _ = load_state(two_work)
+    two_kinds = [e.get("kind") for e in two_state.get("events", [])]
+    check("连续两个需求都能跑完",
+          two_rc == 0 and two_state.get("goal") == "第二任务"
+          and "done" in two_kinds and "第二任务" in plain(two_buf),
+          "rc=%d goal=%r" % (two_rc, two_state.get("goal")))
+    sess = os.path.join(two_work, ".longcode", "session.jsonl")
+    with open(sess, "rb") as f:
+        logs = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+    seqs = [e.get("seq") for e in logs]
+    tasks = [e.get("detail") for e in logs if e.get("kind") == "task"]
+    check("连续任务序号不重号",
+          seqs == list(range(len(seqs)))
+          and tasks == ["第一任务", "第二任务"], repr((seqs, tasks)))
+
     # 非 TTY：setup 失败后应退回行模式并跑完。
     ttyless = tempfile.mkdtemp(prefix="lc-line-")
     proc = subprocess.run([BIN, "--yes", TASK], cwd=ttyless,
@@ -150,6 +242,7 @@ def main():
           os.path.isfile(os.path.join(ttyless, ".longcode", "state.json")))
 
     shutil.rmtree(work, ignore_errors=True)
+    shutil.rmtree(two_work, ignore_errors=True)
     shutil.rmtree(ttyless, ignore_errors=True)
     bad = checks.count(False)
     print("%d check(s), %d failure(s)" % (len(checks), bad))

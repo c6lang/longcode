@@ -149,9 +149,10 @@ static void lctm_event(LcModel *m, Str kind, Str detail)
     char line[LCTM_ENTRY_TEXT] = { 0 };
     int ek = LCTM_TOOL;
 
-    if (kind.eq(SS("task")) || kind.eq(SS("answer")))
+    if (kind.eq(SS("task")) || kind.eq(SS("answer"))
+        || kind.eq(SS("user")))
         ek = LCTM_USER;
-    else if (kind.eq(SS("ask")))
+    else if (kind.eq(SS("ask")) || kind.eq(SS("monitor")))
         ek = LCTM_ASSIST;
     else if (kind.eq(SS("blocked")))
         ek = LCTM_WARN;

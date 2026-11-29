@@ -38,6 +38,11 @@ struct LcToolCall {
     Str args;
 };
 
+enum LcLlmRole {
+    LLLM_SUPERVISOR = 0,     /* 只讨论、写计划、派子代理 */
+    LLLM_WORKER = 1,         /* 子代理：改代码、跑验证 */
+};
+
 struct LcLlm {
     Str kind;        /* mock / openai / ollama / anthropic */
     Str base_url;
@@ -45,7 +50,9 @@ struct LcLlm {
     Str api_key;
     Str proxy;
     int step;
+    int role;
     int ask_first;   /* 测试用：先问一句再走 mock 脚本 */
+    int user_dirty;  /* 收到补充：mock 先回一句，且不推进任务脚本 */
 };
 
 void lcllm_init(LcLlm *l, LcConfig *c)
@@ -56,15 +63,80 @@ void lcllm_init(LcLlm *l, LcConfig *c)
     l->api_key = c->api_key;
     l->proxy = c->proxy;
     l->step = 0;
+    l->role = LLLM_SUPERVISOR;
     l->ask_first = 0;
+    l->user_dirty = 0;
     /* 默认配置就是 model=mock；即使 kind 还是缺省的 openai 也走 mock。 */
     if (l->model.eq(SS("mock")) || l->model.s.len == 0)
         l->kind = SS("mock");
 }
 
-/* mock 脚本：计划 → 待办 → 写文件 → 跑验收 → 读回 → done。 */
-static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
+/* 新需求从讨论阶段重新起一轮；供应商连接参数保持不变。 */
+void lcllm_reset(LcLlm *l)
 {
+    if (l != 0) {
+        l->step = 0;
+        l->role = LLLM_SUPERVISOR;
+        l->user_dirty = 0;
+    }
+}
+
+/* mock 在吐出调用时已经把 step 前移；用户在确认闸门补充需求时要退回这一格，
+ * 否则下一轮会越过被挡住的 spawn_worker 直接报脚本结束。真实供应商不靠
+ * step 定位，退回只对 mock 生效。 */
+void lcllm_retry_pending(LcLlm *l)
+{
+    if (l != 0 && l->kind.eq(SS("mock")) && l->step > 0)
+        l->step--;
+}
+
+/* 计划确认后，监工把执行权交给新起的子代理。 */
+void lcllm_begin_worker(LcLlm *l)
+{
+    if (l != 0) {
+        l->step = 0;
+        l->role = LLLM_WORKER;
+        l->user_dirty = 0;
+    }
+}
+
+/* mock：监工回复；确认后由监工派子代理。 */
+static int!error lcllm_mock_worker(LcLlm *l, LcToolCall *out)
+{
+    switch (l->step) {
+    case 0:
+        out->name = SS("write_file");
+        out->args = SS("{\"path\":\"agent-proof.txt\","
+                       "\"content\":\"longcode agent ok\\n\"}");
+        break;
+    case 1:
+        out->name = SS("run");
+        out->args = SS("{\"cmd\":\"true\"}");
+        break;
+    case 2:
+        out->name = SS("read_file");
+        out->args = SS("{\"path\":\"agent-proof.txt\"}");
+        break;
+    case 3:
+        out->name = SS("done");
+        out->args = SS("{\"summary\":\"mock 任务完成\"}");
+        break;
+    default:
+        return err(LLLM_EDONE, "mock 子代理脚本结束");
+    }
+    l->step++;
+    return 0;
+}
+
+static int!error lcllm_mock_supervisor(LcLlm *l, LcToolCall *out)
+{
+    if (l->user_dirty) {
+        l->user_dirty = 0;
+        out->name = SS("monitor_msg");
+        out->args = SS("{\"message\":\"监工：收到补充，我会把它纳入计划；"
+                       "确认前不会改文件。\"}");
+        return 0;
+    }
     if (l->ask_first && l->step == 0) {
         out->name = SS("ask_user");
         out->args = SS("{\"question\":\"需求确认？\"}");
@@ -73,37 +145,36 @@ static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
     }
     switch (l->step) {
     case 0:
+        out->name = SS("monitor_msg");
+        out->args = SS("{\"message\":\"监工：已收到需求。我先整理计划和"
+                       "验收标准；你可以继续补充，按 y 后才改代码。\"}");
+        break;
+    case 1:
         out->name = SS("plan_write");
         out->args = SS("{\"plan\":\"写证明文件，跑一条验收命令，读回后标记完成\"}");
         break;
-    case 1:
+    case 2:
         out->name = SS("todo_write");
         out->args = SS("{\"todos\":["
                        "{\"text\":\"写 agent-proof.txt\",\"status\":\"done\"},"
                        "{\"text\":\"跑验收命令\",\"status\":\"done\"}]}");
         break;
-    case 2:
-        out->name = SS("write_file");
-        out->args = SS("{\"path\":\"agent-proof.txt\","
-                       "\"content\":\"longcode agent ok\\n\"}");
-        break;
     case 3:
-        out->name = SS("run");
-        out->args = SS("{\"cmd\":\"true\"}");
-        break;
-    case 4:
-        out->name = SS("read_file");
-        out->args = SS("{\"path\":\"agent-proof.txt\"}");
-        break;
-    case 5:
-        out->name = SS("done");
-        out->args = SS("{\"summary\":\"mock 任务完成\"}");
+        out->name = SS("spawn_worker");
+        out->args = SS("{\"task\":\"执行已确认的计划并验证\"}");
         break;
     default:
-        return err(LLLM_EDONE, "mock 脚本结束");
+        return err(LLLM_EDONE, "mock 监工脚本结束");
     }
     l->step++;
     return 0;
+}
+
+static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
+{
+    if (l->role == LLLM_WORKER)
+        return lcllm_mock_worker(l, out);
+    return lcllm_mock_supervisor(l, out);
 }
 
 static Str!error lcllm_dup(Arena *a, Str src)
@@ -203,11 +274,20 @@ static int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
 /* 一次 HTTP(S) POST；http:// 可以走代理，https 直连。 */
 static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
 {
-    static const char sysprompt[] =
-        "你是 longcode 的编程代理。只输出一个 JSON 对象，格式为 "
-        "{\"tool\":\"工具名\",\"args\":\"参数JSON字符串\"}。"
-        "可用工具：plan_write、todo_write、write_file、edit_file、"
-        "read_file、run、build、test、done。不要解释，不要 Markdown。";
+    Str sysprompt = l->role == LLLM_WORKER
+        ? SS("你是 longcode 监工派出的子代理。只输出一个 JSON 对象，格式为 "
+             "{\"tool\":\"工具名\",\"args\":\"参数JSON字符串\"}。"
+             "计划已经由用户确认；按计划改代码、跑验收，用 read_file 核对，"
+             "完成时调用 done。不要和用户讨论，不要重写计划。"
+             "可用 write_file、edit_file、read_file、run、build、test、done。"
+             "不要解释，不要 Markdown。")
+        : SS("你是 longcode 的监工。只输出一个 JSON 对象，格式为 "
+             "{\"tool\":\"工具名\",\"args\":\"参数JSON字符串\"}。"
+             "你的职责是讨论需求、用 monitor_msg 回复、用 ask_user 追问、"
+             "用 plan_write 和 todo_write 整理计划。"
+             "确认前禁止写文件或执行。用户按 y 确认计划后，只调用一次 "
+             "spawn_worker 派子代理执行；监工自己永远不改代码。"
+             "不要解释，不要 Markdown。");
     char host[256] = { 0 };
     char phost[256] = { 0 };
     char hosthdr[300] = { 0 };
@@ -290,7 +370,7 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
 
     snprintf(user, sizeof user,
              "目标：%.*s\n计划：%.*s\n待办：%d 条\n"
-             "请给出下一步工具调用。",
+             "最新用户补充：%.*s\n请给出下一步工具调用。",
              st != 0 ? st->goal.s.len : 0,
              st != 0 ? st->goal.s.data : "",
              st != 0 ? st->plan.s.len : 0,
@@ -298,7 +378,7 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
              st != 0 ? st->ntodos : 0,
              st != 0 ? st->answer.s.len : 0,
              st != 0 ? st->answer.s.data : "");
-    lcllm_esc(SS(sysprompt), esys, (int)sizeof esys);
+    lcllm_esc(sysprompt, esys, (int)sizeof esys);
     lcllm_esc(str(user), euser, (int)sizeof euser);
     if (l->api_key.s.len > 0) {
         snprintf(body, sizeof body,
@@ -409,18 +489,46 @@ test "mock 按脚本吐调用" {
     if (!l.kind.eq(SS("mock")))
         return err(1, "默认配置应该走 mock");
     try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("monitor_msg")))
+        return err(2, "第一步不是监工回复");
+    try lcllm_next(&l, 0, 0, &call);
     if (!call.name.eq(SS("plan_write")))
-        return err(2, "第一步不是 plan_write");
+        return err(3, "第二步不是 plan_write");
+    l.user_dirty = 1;
+    try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("monitor_msg")) || l.step != 2)
+        return err(6, "补充消息不应推进任务脚本");
     try lcllm_next(&l, 0, 0, &call);
     if (!call.name.eq(SS("todo_write")))
-        return err(3, "第二步不是 todo_write");
-    l.step = 6;
+        return err(7, "监工第三步不是 todo_write");
+    try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("spawn_worker")))
+        return err(8, "监工确认后不是派子代理");
+    lcllm_retry_pending(&l);
+    if (l.step != 3)
+        return err(12, "补充打断后没有退回待确认调用");
+    try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("spawn_worker")))
+        return err(13, "退回后没有重新发出被挡住的调用");
     lcllm_next(&l, 0, 0, &call) catch e {
         if (e.id != LLLM_EDONE)
             return err(4, "脚本结束后错误码不对");
+    };
+    lcllm_begin_worker(&l);
+    try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("write_file")))
+        return err(9, "子代理第一步不是写文件");
+    try lcllm_next(&l, 0, 0, &call);
+    try lcllm_next(&l, 0, 0, &call);
+    try lcllm_next(&l, 0, 0, &call);
+    if (!call.name.eq(SS("done")))
+        return err(10, "子代理最后不是 done");
+    lcllm_next(&l, 0, 0, &call) catch e {
+        if (e.id != LLLM_EDONE)
+            return err(5, "子代理脚本结束错误码不对");
         return 0;
     };
-    return err(5, "脚本结束后没有报错");
+    return err(11, "子代理脚本结束后没有报错");
 }
 
 test "解析模型回复里的工具调用" {

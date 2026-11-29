@@ -300,6 +300,55 @@ int!error invoke(LcAskTool *self, Arena *a, Str *args, LcToolResult *out)
     return 0;
 }
 
+/* ---- monitor_msg ---- */
+
+struct LcMonitorMsgTool {
+    int unused;
+};
+
+Str name(LcMonitorMsgTool *self)
+{
+    (void)self;
+    return SS("monitor_msg");
+}
+
+Str summary(LcMonitorMsgTool *self)
+{
+    (void)self;
+    return SS("原样返回一条监控消息，不改任务状态");
+}
+
+Str schema(LcMonitorMsgTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"message\"],"
+              "\"properties\":{\"message\":{\"type\":\"string\"}}}");
+}
+
+int!error invoke(LcMonitorMsgTool *self, Arena *a, Str *args,
+                 LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str msg = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return 0;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        return err(LCPL_ECALL, "参数不是合法 JSON");
+    };
+    msg = doc.get_str("message", "");
+    if (msg.s.len == 0) {
+        return err(LCPL_ECALL, "message 为空");
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a, msg);
+    out->body = out->summary;
+    out->evidence = SS("");
+    return 0;
+}
+
 /* ---- done ---- */
 
 struct LcDoneTool {
@@ -362,6 +411,7 @@ int!error lcplan_add_tools(LcRegistry *reg, LcState *st, LcVerify *v)
     static LcTodoWriteTool tw;
     static LcTodoReadTool tr;
     static LcAskTool ask;
+    static LcMonitorMsgTool monitor;
     static LcDoneTool done;
 
     pw.st = st;
@@ -377,6 +427,7 @@ int!error lcplan_add_tools(LcRegistry *reg, LcState *st, LcVerify *v)
     try lcreg_add(reg, tw);
     try lcreg_add(reg, tr);
     try lcreg_add(reg, ask);
+    try lcreg_add(reg, monitor);
     try lcreg_add(reg, done);
     return 0;
 }
@@ -396,7 +447,7 @@ test "计划/待办/done 闸门" {
     lcst_init(&st);
     lcv_init(&v);
     try lcplan_add_tools(&reg, &st, &v);
-    if (lcreg_count(&reg) != 6)
+    if (lcreg_count(&reg) != 7)
         return err(1, "plan 工具数量不对");
     try lcreg_invoke(&reg, SS("plan_write"), &a, &pw, &r);
     if (!r.ok)
@@ -423,4 +474,32 @@ test "计划/待办/done 闸门" {
     try lcreg_invoke(&reg, SS("done"), &a, &dn, &r);
     if (!r.ok)
         return err(8, "有证据却报不了完成");
+}
+
+test "monitor_msg 原样返回与空消息" {
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcRegistry reg = { 0 };
+    u8 buf[4096] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    Str msg = SS("{\"message\":\"  监控 OK\\n原样返回  \"}");
+    Str want = SS("  监控 OK\n原样返回  ");
+    Str empty = SS("{\"message\":\"\"}");
+
+    lcst_init(&st);
+    lcv_init(&v);
+    try lcplan_add_tools(&reg, &st, &v);
+    try lcreg_invoke(&reg, SS("monitor_msg"), &a, &msg, &r);
+    if (!r.ok || !r.summary.eq(want) || !r.body.eq(want))
+        return err(1, "monitor_msg 没有原样返回消息");
+    if (r.evidence.s.len != 0)
+        return err(2, "monitor_msg evidence 应为空");
+    a.reset();
+    lcreg_invoke(&reg, SS("monitor_msg"), &a, &empty, &r) catch e {
+        if (e.id != LCPL_ECALL)
+            return err(3, "monitor_msg 空消息错误码不对");
+        return 0;
+    };
+    return err(4, "monitor_msg 不应接受空消息");
 }

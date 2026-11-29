@@ -15,9 +15,11 @@
  */
 module lc.tui;
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -236,6 +238,13 @@ static int lctui_spawn(LcTui *t)
         t->ag->interactive = 1;
         t->ag->quit = 0;
         t->ag->confirmed = t->confirmed ? 1 : 0;
+        if (t->ag->sess && t->ag->st) {
+            lcsess_event(t->ag->sess, SS("task"), t->ag->st->goal) catch e {
+                (void)e;
+                goto task_logged;
+            };
+        }
+task_logged:
         lcagent_run(t->ag) catch e {
             rc = e.id;
             goto child_done;
@@ -272,6 +281,7 @@ async int lctui_done_watch(void *vp)
     char c = 0;
     int status = 0;
     int rc = -1;
+    int sig = 0;
     int pid = 0;
     char msg[LCTUI_MSG] = { 0 };
 
@@ -282,14 +292,19 @@ async int lctui_done_watch(void *vp)
     (void)read(t->done_fd, &c, 1);
     lctui_close_fd(&t->done_fd);
     pid = t->child_pid;
-    if (pid > 0 && waitpid(pid, &status, 0) == pid)
+    if (pid > 0 && waitpid(pid, &status, 0) == pid) {
         rc = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1;
+        sig = (status & 0x7f) != 0 ? status & 0x7f : 0;
+    }
     lctui_run_cleanup(t);
     t->view.done = rc == 0;
     {
         Str r = rc < 0 ? SS("异常退出") : lctui_rc_text(rc);
 
-        snprintf(msg, sizeof msg, "agent %.*s", r.s.len, r.s.data);
+        if (sig > 0)
+            snprintf(msg, sizeof msg, "agent 异常退出 signal=%d", sig);
+        else
+            snprintf(msg, sizeof msg, "agent %.*s", r.s.len, r.s.data);
     }
     lctui_tip(t, str(msg));
     lctui_pump(t);
@@ -299,16 +314,12 @@ async int lctui_done_watch(void *vp)
 static void lctui_start(LcTui *t, Str goal)
 {
     Str g = goal;
-    int seq = 0;
 
     if (t->running) {
         lctui_tip(t, SS("agent 还在跑"));
         return;
     }
-    if (!t->confirmed) {
-        lctui_tip(t, SS("先按 y 确认计划"));
-        return;
-    }
+    /* 未确认时先进入监工讨论；agent 自己把写/执行挡在 y 之前。 */
     if (g.s.len <= 0 && t->model.snap.valid)
         g = str(t->model.snap.goal);
     if (g.s.len <= 0 && t->ag && t->ag->st)
@@ -325,16 +336,22 @@ static void lctui_start(LcTui *t, Str goal)
         };
     }
     if (t->ag && t->ag->sess && t->ag->sess->f) {
-        lcsess_event(t->ag->sess, SS("task"), g) catch e {
+        lcsess_resync(t->ag->sess) catch e {
             (void)e;
-            goto logged;
+            lctui_tip(t, SS("会话日志读不了"));
+            return;
         };
-logged:
-        seq = t->ag->sess->seq - 1;
-        lctm_add(&t->model, LCTM_USER, seq, g);
+    }
+    /* 每条新需求重新走一遍讨论/确认，除非命令行给了 --yes。 */
+    if (!t->cfg->yes) {
+        t->confirmed = 0;
+        if (t->ag)
+            t->ag->confirmed = 0;
     }
     lced_clear(&t->edit);
     t->view.done = 0;
+    if (t->ag && t->ag->llm)
+        lcllm_reset(t->ag->llm);
     if (lctui_spawn(t) != 0) {
         lctui_tip(t, SS("起后台 agent 失败"));
         return;
@@ -343,28 +360,35 @@ logged:
     lctui_tip(t, SS("agent 已启动"));
 }
 
+/* 回答与补充共用一根管道；一次 write 保证子进程不会读到半条消息。 */
 static void lctui_answer(LcTui *t)
 {
     Str in = lctui_input(t);
+    char line[4002] = { 0 };
+    int asking = t->asked;
     int n = 0;
 
     if (!t->running || t->ans_w < 0) {
-        lctui_tip(t, SS("没有在跑，回答没处送"));
+        lctui_tip(t, SS("监工没在跑，消息没处送"));
         return;
     }
     if (in.s.len <= 0)
         return;
-    n = (int)write(t->ans_w, in.s.data, (size_t)in.s.len);
-    if (n == in.s.len)
-        n = (int)write(t->ans_w, "\n", 1);
-    else
-        n = -1;
-    if (n != 1) {
-        lctui_tip(t, SS("回答没送出去"));
+    if (in.s.len > 4000) {
+        lctui_tip(t, SS("一条消息最多 4000 字节"));
+        return;
+    }
+    memcpy(line, in.s.data, (size_t)in.s.len);
+    line[in.s.len] = '\n';
+    do {
+        n = (int)write(t->ans_w, line, (size_t)in.s.len + 1);
+    } while (n < 0 && errno == EINTR);
+    if (n != in.s.len + 1) {
+        lctui_tip(t, SS("消息没送出去"));
         return;
     }
     lced_clear(&t->edit);
-    lctui_tip(t, SS("回答已发送"));
+    lctui_tip(t, asking ? SS("回答已发送") : SS("补充已发给监工"));
 }
 
 /* ==== 按键 ==== */
@@ -469,11 +493,11 @@ static void lctui_key(LcTui *t, LcKey *k)
         return;
     }
     if (k->kind == LCK_ENTER || k->kind == LCK_NEWLINE) {
-        if (asked)
+        if (!empty && (asked || t->running))
             lctui_answer(t);
         else if (!empty)
             lctui_start(t, lctui_input(t));
-        else
+        else if (!asked && !t->running)
             lctui_start(t, SS(""));
         return;
     }

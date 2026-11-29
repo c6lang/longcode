@@ -296,8 +296,8 @@ static void lcv_transcript(LcView *vw, LcModel *m, int body)
     if (start < 0)
         start = 0;
     if (!m || m->tr.n <= 0) {
-        lcfr_row(&vw->f, LCS_DIM, SS("  还没有任务。按 r 跑一个，"));
-        lcfr_row(&vw->f, LCS_DIM, SS("  或 ? 看键位。"));
+        lcfr_row(&vw->f, LCS_DIM, SS("  输入需求，回车和监工讨论。"));
+        lcfr_row(&vw->f, LCS_DIM, SS("  计划确认后才改代码；? 看键位。"));
         return;
     }
     skip = start;
@@ -620,7 +620,7 @@ test "矮屏：8 行先丢提示行，保留输入与脚注" {
         return err(1, "8 行不该显示快捷键行");
     if (!str(snap).contains(SS("❯")))
         return err(2, "输入行丢了");
-    if (!str(snap).contains(SS("还没有任务")))
+    if (!str(snap).contains(SS("输入需求")))
         return err(3, "空转录占位丢了");
     if (!lcv_lines_ok(&vw.f, 30))
         return err(4, "行超宽");
