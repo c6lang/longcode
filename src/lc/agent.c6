@@ -73,7 +73,7 @@ int!error lcagent_run(LcAgent *ag)
         LcToolCall call = { 0 };
         LcToolResult r = { 0 };
 
-        lcllm_next(ag->llm, ag->st, &call) catch e {
+        lcllm_next(ag->llm, ag->st, ag->a, &call) catch e {
             if (e.id == LLLM_EDONE)
                 return 0;
             return e;
