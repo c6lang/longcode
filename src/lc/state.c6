@@ -1,0 +1,133 @@
+/* lc/state —— 一次任务的内存状态：目标、计划、待办。
+ *
+ * 工具通过指针读写它；状态机在 lc.agent。这里不落盘，落盘是 lc.session
+ * 的事（JSONL 事件日志）。
+ */
+module lc.state;
+
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.mem;
+import std.core.types;
+import std.text.str;
+
+enum TodoStatus {
+    TODO_PENDING = 0,
+    TODO_DOING = 1,
+    TODO_DONE = 2,
+};
+
+enum Error {
+    LCST_EFULL = 1,
+    LCST_ENOMEM = 2,
+};
+
+struct LcTodo {
+    Str text;
+    int status;
+};
+
+#define LC_STATE_MAX_TODOS 32
+
+#define LC_STATE_STORAGE 32768
+
+struct LcState {
+    Str goal;
+    Str plan;
+    LcTodo todos[LC_STATE_MAX_TODOS];
+    int ntodos;
+    Arena arena;                 /* 拥有 plan/todo 文本 */
+    u8 storage[LC_STATE_STORAGE];
+};
+
+/* 把外部 Str 复制进状态自己的 Arena，避免调用方 reset 后悬空。 */
+Str!error lcst_dup(LcState *s, Str v)
+{
+    char *p = s->arena.alloc_str(v.s.len);
+
+    if (p == 0)
+        return err(LCST_ENOMEM, "状态存储区放不下");
+    if (v.s.len > 0)
+        memcpy(p, v.s.data, (usize)v.s.len);
+    return str(p);
+}
+
+int!error lcst_set_plan(LcState *s, Str plan)
+{
+    s->plan = try lcst_dup(s, plan);
+    return 0;
+}
+
+void lcst_init(LcState *s)
+{
+    s->arena = arena_make(s->storage, sizeof s->storage);
+    s->goal = SS("");
+    s->plan = SS("");
+    s->ntodos = 0;
+}
+
+int!error lcst_add_todo(LcState *s, Str text, int status)
+{
+    Str copy = { 0 };
+
+    if (s->ntodos >= LC_STATE_MAX_TODOS)
+        return err(LCST_EFULL, "待办列表已满");
+    copy = try lcst_dup(s, text);
+    s->todos[s->ntodos].text = copy;
+    s->todos[s->ntodos].status = status;
+    s->ntodos++;
+    return 0;
+}
+
+void lcst_clear_todos(LcState *s)
+{
+    s->ntodos = 0;
+}
+
+Str lcst_status_name(int status)
+{
+    if (status == TODO_DONE)
+        return SS("done");
+    if (status == TODO_DOING)
+        return SS("doing");
+    return SS("pending");
+}
+
+int lcst_status_of(Str s)
+{
+    if (s.eq(SS("done")))
+        return TODO_DONE;
+    if (s.eq(SS("doing")))
+        return TODO_DOING;
+    return TODO_PENDING;
+}
+
+test "待办增删与状态名" {
+    LcState s = { 0 };
+    int i = 0;
+
+    lcst_init(&s);
+    if (s.ntodos != 0)
+        return err(1, "初始待办不为空");
+    try lcst_add_todo(&s, SS("读代码"), TODO_DOING);
+    try lcst_add_todo(&s, SS("写测试"), TODO_DONE);
+    if (s.ntodos != 2)
+        return err(4, "待办数量不对");
+    if (!lcst_status_name(s.todos[0].status).eq(SS("doing")))
+        return err(5, "状态名不对");
+    if (lcst_status_of(SS("done")) != TODO_DONE)
+        return err(6, "状态解析不对");
+    for (i = s.ntodos; i < LC_STATE_MAX_TODOS; i++)
+        try lcst_add_todo(&s, SS("填满"), TODO_PENDING);
+    lcst_add_todo(&s, SS("溢出"), TODO_PENDING) catch e {
+        (void)e;
+        /* 期望失败：这里把剩下的断言跑完就成功退出。 */
+        lcst_clear_todos(&s);
+        if (s.ntodos != 0)
+            return err(8, "清空失败");
+        return 0;
+    };
+    return err(7, "满员后还能加");
+}

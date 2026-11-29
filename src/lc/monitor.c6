@@ -1,0 +1,144 @@
+/* lc/monitor —— 监工台账：worker 的登记、消息、状态。
+ *
+ * v1 只做内存台账，不 fork 进程；真正的 worker 进程在 lc.worker 里接。
+ * 台账与事件日志分开：这里是「现在谁在干什么」，lc.session 是「发生过什么」。
+ */
+module lc.monitor;
+
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.text.str;
+
+enum LcWorkerState {
+    LCW_RUNNING = 0,
+    LCW_DONE = 1,
+    LCW_STOPPED = 2,
+};
+
+enum Error {
+    LCMON_EFULL = 1,
+    LCMON_ENOTFOUND = 2,
+    LCMON_ENOMEM = 3,
+};
+
+struct LcWorker {
+    int id;
+    Str task;
+    Str note;
+    int state;
+};
+
+#define LC_MON_MAX 16
+#define LC_MON_STORAGE 16384
+
+struct LcMonitor {
+    LcWorker workers[LC_MON_MAX];
+    int n;
+    int next_id;
+    Arena arena;
+    u8 storage[LC_MON_STORAGE];
+};
+
+void lcmon_init(LcMonitor *m)
+{
+    m->arena = arena_make(m->storage, sizeof m->storage);
+    m->n = 0;
+    m->next_id = 1;
+}
+
+Str!error lcmon_dup(LcMonitor *m, Str v)
+{
+    char *p = m->arena.alloc_str(v.s.len);
+
+    if (p == 0)
+        return err(LCMON_ENOMEM, "监工台账存储区放不下");
+    if (v.s.len > 0)
+        memcpy(p, v.s.data, (usize)v.s.len);
+    return str(p);
+}
+
+int!error lcmon_add(LcMonitor *m, Str task)
+{
+    int id = 0;
+    Str copy = { 0 };
+
+    if (m->n >= LC_MON_MAX)
+        return err(LCMON_EFULL, "worker 台账已满");
+    id = m->next_id++;
+    copy = try lcmon_dup(m, task);
+    m->workers[m->n].id = id;
+    m->workers[m->n].task = copy;
+    m->workers[m->n].note = SS("");
+    m->workers[m->n].state = LCW_RUNNING;
+    m->n++;
+    return id;
+}
+
+LcWorker *lcmon_find(LcMonitor *m, int id)
+{
+    int i = 0;
+
+    for (i = 0; i < m->n; i++)
+        if (m->workers[i].id == id)
+            return &m->workers[i];
+    return 0;
+}
+
+int!error lcmon_msg(LcMonitor *m, int id, Str note)
+{
+    LcWorker *w = lcmon_find(m, id);
+
+    if (w == 0)
+        return err(LCMON_ENOTFOUND, "没有这个 worker");
+    w->note = try lcmon_dup(m, note);
+    return 0;
+}
+
+int!error lcmon_set_state(LcMonitor *m, int id, int state)
+{
+    LcWorker *w = lcmon_find(m, id);
+
+    if (w == 0)
+        return err(LCMON_ENOTFOUND, "没有这个 worker");
+    w->state = state;
+    return 0;
+}
+
+Str lcmon_state_name(int state)
+{
+    if (state == LCW_DONE)
+        return SS("done");
+    if (state == LCW_STOPPED)
+        return SS("stopped");
+    return SS("running");
+}
+
+test "worker 台账增查改" {
+    LcMonitor m = { 0 };
+    LcWorker *w = 0;
+    int a = 0;
+    int b = 0;
+
+    lcmon_init(&m);
+    a = try lcmon_add(&m, SS("改登录页"));
+    if (a != 1)
+        return err(1, "第一个 worker id 不是 1");
+    b = try lcmon_add(&m, SS("补测试"));
+    if (b != 2 || m.n != 2)
+        return err(2, "第二个 worker 不对");
+    w = lcmon_find(&m, a);
+    if (w == 0 || !w->task.eq(SS("改登录页")))
+        return err(3, "按 id 找不到");
+    try lcmon_msg(&m, a, SS("已改完一半"));
+    if (!m.workers[0].note.eq(SS("已改完一半")))
+        return err(5, "消息没记上");
+    try lcmon_set_state(&m, a, LCW_DONE);
+    if (!lcmon_state_name(m.workers[0].state).eq(SS("done")))
+        return err(7, "状态名不对");
+    if (lcmon_find(&m, 99) != 0)
+        return err(8, "不存在的 id 却找到了");
+}

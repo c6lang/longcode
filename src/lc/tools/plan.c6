@@ -1,0 +1,431 @@
+/* lc/tools/plan —— 计划、待办、提问、报完成。
+ *
+ * 这些工具读写 lc.state 的 LcState；它们不跑命令、不写文件，只改内存状态。
+ * done 额外看 lc.verify 的证据闸门：没有「最后改动之后的 rc=0 证据」就拒绝
+ * 报完成，并把还差什么写进 summary。
+ */
+module lc.tools.plan;
+
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.text.str;
+import lc.state;
+import lc.tool;
+import lc.verify;
+
+enum Error {
+    LCPL_ESTATE = 1,
+};
+
+
+/* ---- plan_write ---- */
+
+struct LcPlanWriteTool {
+    LcState *st;
+};
+
+Str name(LcPlanWriteTool *self)
+{
+    (void)self;
+    return SS("plan_write");
+}
+
+Str summary(LcPlanWriteTool *self)
+{
+    (void)self;
+    return SS("覆盖写任务计划（discuss 阶段的主要产物）");
+}
+
+Str schema(LcPlanWriteTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"plan\"],"
+              "\"properties\":{\"plan\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcPlanWriteTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str plan = { 0 };
+
+    if (self == 0 || self->st == 0 || a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    plan = doc.get_str("plan", "");
+    if (plan.s.len == 0) {
+        lct_fail(out, SS("plan 为空"));
+        return -1;
+    }
+    lcst_set_plan(self->st, plan) catch e {
+        out->ok = 0;
+        out->summary = lct_arena_str(a, e.msg);
+        return 0;
+    };
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"计划已写入（{plan.s.len} 字节）"));
+    out->body = self->st->plan;
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- plan_read ---- */
+
+struct LcPlanReadTool {
+    LcState *st;
+};
+
+Str name(LcPlanReadTool *self)
+{
+    (void)self;
+    return SS("plan_read");
+}
+
+Str summary(LcPlanReadTool *self)
+{
+    (void)self;
+    return SS("读回当前计划");
+}
+
+Str schema(LcPlanReadTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\"}");
+}
+
+int invoke(LcPlanReadTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    (void)args;
+    if (self == 0 || self->st == 0 || out == 0)
+        return -1;
+    out->ok = 1;
+    out->summary = lct_arena_str(a,
+                                str(f"计划 {self->st->plan.s.len} 字节"));
+    out->body = self->st->plan;
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- todo_write ---- */
+
+struct LcTodoWriteTool {
+    LcState *st;
+};
+
+Str name(LcTodoWriteTool *self)
+{
+    (void)self;
+    return SS("todo_write");
+}
+
+Str summary(LcTodoWriteTool *self)
+{
+    (void)self;
+    return SS("覆盖写待办列表（text + pending/doing/done）");
+}
+
+Str schema(LcTodoWriteTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"todos\"],"
+              "\"properties\":{\"todos\":{\"type\":\"array\",\"items\":{"
+              "\"type\":\"object\",\"required\":[\"text\"],"
+              "\"properties\":{\"text\":{\"type\":\"string\"},"
+              "\"status\":{\"type\":\"string\"}}}}}}");
+}
+
+int invoke(LcTodoWriteTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Json *arr = 0;
+    int i = 0;
+
+    if (self == 0 || self->st == 0 || a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    arr = doc.get("todos");
+    if (arr == 0) {
+        lct_fail(out, SS("todos 不是数组"));
+        return -1;
+    }
+    lcst_clear_todos(self->st);
+    for (i = 0; i < arr->count(); i++) {
+        Json *e = arr->at(i);
+        Str text = { 0 };
+        Str status = { 0 };
+
+        if (e == 0) {
+            lct_fail(out, SS("todos 里有非对象项"));
+            return -1;
+        }
+        text = e->get_str("text", "");
+        status = e->get_str("status", "pending");
+        if (text.s.len == 0) {
+            lct_fail(out, SS("待办为空"));
+            return -1;
+        }
+        lcst_add_todo(self->st, text, lcst_status_of(status)) catch e {
+            out->ok = 0;
+            out->summary = lct_arena_str(a, e.msg);
+            return 0;
+        };
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a,
+                                str(f"待办 {self->st->ntodos} 条"));
+    out->body = SS("");
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- todo_read ---- */
+
+struct LcTodoReadTool {
+    LcState *st;
+};
+
+Str name(LcTodoReadTool *self)
+{
+    (void)self;
+    return SS("todo_read");
+}
+
+Str summary(LcTodoReadTool *self)
+{
+    (void)self;
+    return SS("读回当前待办列表");
+}
+
+Str schema(LcTodoReadTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\"}");
+}
+
+int invoke(LcTodoReadTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    int cap = 0;
+    char *buf = 0;
+    int len = 0;
+    int i = 0;
+    int j = 0;
+
+    (void)args;
+    if (self == 0 || self->st == 0 || a == 0 || out == 0)
+        return -1;
+    cap = a->room() - 512;
+    if (cap > 8192)
+        cap = 8192;             /* 留足空间给 f-string 临时串 */
+    if (cap <= 0) {
+        lct_fail(out, SS("Arena 放不下待办"));
+        return -1;
+    }
+    buf = a->alloc_str(cap);
+    if (buf == 0) {
+        lct_fail(out, SS("Arena 放不下待办"));
+        return -1;
+    }
+    buf[0] = 0;
+    for (i = 0; i < self->st->ntodos; i++) {
+        Str stname = lcst_status_name(self->st->todos[i].status);
+        Str text = self->st->todos[i].text;
+        Str line = str(f"{i + 1}. [{stname.s}] {text.s}");
+
+        if (len + line.s.len + 2 > cap)
+            break;
+        for (j = 0; j < line.s.len; j++)
+            buf[len + j] = line.s.data[j];
+        len += line.s.len;
+        buf[len++] = '\n';
+        buf[len] = 0;
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a,
+                                str(f"待办 {self->st->ntodos} 条"));
+    out->body = str(buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+/* ---- ask_user ---- */
+
+struct LcAskTool {
+    LcState *st;
+};
+
+Str name(LcAskTool *self)
+{
+    (void)self;
+    return SS("ask_user");
+}
+
+Str summary(LcAskTool *self)
+{
+    (void)self;
+    return SS("问用户一个问题并暂停自主循环，等确认");
+}
+
+Str schema(LcAskTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"question\"],"
+              "\"properties\":{\"question\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcAskTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str q = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    q = doc.get_str("question", "");
+    if (q.s.len == 0) {
+        lct_fail(out, SS("question 为空"));
+        return -1;
+    }
+    out->ok = 0;
+    out->summary = lct_arena_str(a, str(f"待确认：{q.s}"));
+    out->body = SS("");
+    out->evidence = SS("needs_user");
+    return 0;
+}
+
+/* ---- done ---- */
+
+struct LcDoneTool {
+    LcState *st;
+    LcVerify *v;
+};
+
+Str name(LcDoneTool *self)
+{
+    (void)self;
+    return SS("done");
+}
+
+Str summary(LcDoneTool *self)
+{
+    (void)self;
+    return SS("报完成；没有最后改动之后的通过证据会被拒绝");
+}
+
+Str schema(LcDoneTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"summary\"],"
+              "\"properties\":{\"summary\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcDoneTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str msg = { 0 };
+
+    if (self == 0 || self->v == 0 || a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    msg = doc.get_str("summary", "完成");
+    if (!lcv_ready(self->v)) {
+        lct_fail(out, lcv_hint(self->v));
+        out->summary = lct_arena_str(a, lcv_hint(self->v));
+        return 0;
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a, msg);
+    out->body = SS("");
+    out->evidence = lct_arena_str(a,
+                                 str(f"changes={self->v->changes}"));
+    return 0;
+}
+
+/* ---- 注册 ---- */
+
+int!error lcplan_add_tools(LcRegistry *reg, LcState *st, LcVerify *v)
+{
+    /* 注册表只存 interface（指向具体对象的指针），不能指向 add_tools 的
+     * 栈上局部变量——函数返回后就是悬空指针。用静态对象，生命周期跟进程。 */
+    static LcPlanWriteTool pw;
+    static LcPlanReadTool pr;
+    static LcTodoWriteTool tw;
+    static LcTodoReadTool tr;
+    static LcAskTool ask;
+    static LcDoneTool done;
+
+    pw.st = st;
+    pr.st = st;
+    tw.st = st;
+    tr.st = st;
+    ask.st = st;
+    done.st = st;
+    done.v = v;
+
+    try lcreg_add(reg, pw);
+    try lcreg_add(reg, pr);
+    try lcreg_add(reg, tw);
+    try lcreg_add(reg, tr);
+    try lcreg_add(reg, ask);
+    try lcreg_add(reg, done);
+    return 0;
+}
+
+test "计划/待办/done 闸门" {
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcRegistry reg = { 0 };
+    u8 buf[65536] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    Str pw = SS("{\"plan\":\"1. 读仓库\\n2. 改代码\\n3. 跑测试\"}");
+    Str tw = SS("{\"todos\":[{\"text\":\"读仓库\",\"status\":\"doing\"},"
+                "{\"text\":\"改代码\"}]}");
+    Str dn = SS("{\"summary\":\"做完了\"}");
+
+    lcst_init(&st);
+    lcv_init(&v);
+    try lcplan_add_tools(&reg, &st, &v);
+    if (lcreg_count(&reg) != 6)
+        return err(1, "plan 工具数量不对");
+    if (lcreg_invoke(&reg, SS("plan_write"), &a, &pw, &r) != 0 || !r.ok)
+        return err(2, "plan_write 失败");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("todo_write"), &a, &tw, &r) != 0 || !r.ok)
+        return err(3, "todo_write 失败");
+    if (st.ntodos != 2 || st.todos[0].status != 1)
+        return err(4, "待办状态不对");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("todo_read"), &a, &tw, &r) != 0 || !r.ok)
+        return err(5, "todo_read 失败");
+    if (!r.body.contains(SS("[doing] 读仓库")))
+        return err(6, "待办输出不对");
+    a.reset();
+    lcv_change(&v);
+    if (lcreg_invoke(&reg, SS("done"), &a, &dn, &r) != 0 || r.ok)
+        return err(7, "没证据也报完成");
+    lcv_note(&v, SS("make test"), 0);
+    a.reset();
+    if (lcreg_invoke(&reg, SS("done"), &a, &dn, &r) != 0 || !r.ok)
+        return err(8, "有证据却报不了完成");
+}

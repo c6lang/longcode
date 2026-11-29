@@ -1,0 +1,216 @@
+/* lc/tools/memory —— 项目记忆：往 .longcode/memory.log 追加，按子串检索。
+ *
+ * 为什么是纯文本而不是 JSONL：agent 与人都用 grep 看；一条一行，写失败也
+ * 不会把整个文件弄坏。真正的结构化事件日志在 lc.session。
+ */
+module lc.tools.memory;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.os.fs;
+import std.text.str;
+import lc.tool;
+
+enum Error {
+    LCM_EREAD = 1,
+    LCM_EWRITE = 2,
+    LCM_ENOMEM = 3,
+};
+
+#define LCM_DIR  ".longcode"
+#define LCM_FILE ".longcode/memory.log"
+#define LCM_MAX_LINE 4096
+
+struct LcmAddTool {
+    int unused;
+};
+
+Str name(LcmAddTool *self)
+{
+    (void)self;
+    return SS("memory_add");
+}
+
+Str summary(LcmAddTool *self)
+{
+    (void)self;
+    return SS("往项目记忆追加一条（一行一条，跨会话保留）");
+}
+
+Str schema(LcmAddTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"text\"],"
+              "\"properties\":{\"text\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcmAddTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str text = { 0 };
+    FILE *f = 0;
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    text = doc.get_str("text", "");
+    if (text.s.len == 0) {
+        lct_fail(out, SS("text 为空"));
+        return -1;
+    }
+    fs_mkdir_p(LCM_DIR, 0755) catch e {
+        (void)e;
+        lct_fail(out, SS("建 .longcode 目录失败"));
+        return -1;
+    };
+    f = fopen(LCM_FILE, "ab");
+    if (f == 0) {
+        lct_fail(out, SS("打开 memory.log 失败"));
+        return -1;
+    }
+    defer fclose(f);
+    if (text.s.len > 0
+        && fwrite(text.s.data, 1, (usize)text.s.len, f) != (usize)text.s.len) {
+        lct_fail(out, SS("写 memory.log 失败"));
+        return -1;
+    }
+    fputc('\n', f);
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"记下 {text.s.len} 字节"));
+    out->body = SS("");
+    out->evidence = SS("");
+    return 0;
+}
+
+struct LcmSearchTool {
+    int unused;
+};
+
+Str name(LcmSearchTool *self)
+{
+    (void)self;
+    return SS("memory_search");
+}
+
+Str summary(LcmSearchTool *self)
+{
+    (void)self;
+    return SS("按子串检索项目记忆，输出命中的行");
+}
+
+Str schema(LcmSearchTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"query\"],"
+              "\"properties\":{\"query\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcmSearchTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str q = { 0 };
+    FILE *f = 0;
+    int cap = 0;
+    char *buf = 0;
+    int len = 0;
+    char line[LCM_MAX_LINE] = { 0 };
+    int hits = 0;
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    q = doc.get_str("query", "");
+    if (q.s.len == 0) {
+        lct_fail(out, SS("query 为空"));
+        return -1;
+    }
+    f = fopen(LCM_FILE, "rb");
+    if (f == 0) {
+        lct_fail(out, SS("还没有项目记忆"));
+        return -1;
+    }
+    defer fclose(f);
+    cap = a->room() - 512;
+    if (cap <= 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    buf = a->alloc_str(cap);
+    if (buf == 0) {
+        lct_fail(out, SS("Arena 放不下结果"));
+        return -1;
+    }
+    buf[0] = 0;
+    while (fgets(line, sizeof line, f) != 0 && hits < 100) {
+        if (strstr(line, q.s.data) == 0)
+            continue;
+        if (len + (int)strlen(line) + 2 > cap)
+            break;
+        memcpy(buf + len, line, strlen(line));
+        len += (int)strlen(line);
+        if (len > 0 && buf[len - 1] != '\n')
+            buf[len++] = '\n';
+        buf[len] = 0;
+        hits++;
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a, str(f"命中 {hits} 条"));
+    out->body = str(buf);
+    out->evidence = SS("");
+    return 0;
+}
+
+int!error lcmem_add_tools(LcRegistry *reg)
+{
+    LcmAddTool add = { 0 };
+    LcmSearchTool search = { 0 };
+
+    try lcreg_add(reg, add);
+    try lcreg_add(reg, search);
+    return 0;
+}
+
+test "记忆追加与检索" {
+    LcRegistry reg = { 0 };
+    u8 buf[16384] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    Str add = SS("{\"text\":\"alpha secret 42\"}");
+    Str bad = SS("{\"text\":\"beta only\"}");
+    Str find = SS("{\"query\":\"alpha\"}");
+
+    try lcmem_add_tools(&reg);
+    if (lcreg_count(&reg) != 2)
+        return err(1, "memory 工具数量不对");
+    if (lcreg_invoke(&reg, SS("memory_add"), &a, &add, &r) != 0 || !r.ok)
+        return err(2, "追加记忆失败");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("memory_add"), &a, &bad, &r) != 0 || !r.ok)
+        return err(3, "追加第二条失败");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("memory_search"), &a, &find, &r) != 0
+        || !r.ok)
+        return err(4, "检索失败");
+    if (!r.body.contains(SS("alpha secret 42")))
+        return err(5, "没检索到 alpha");
+    if (r.body.contains(SS("beta only")))
+        return err(6, "检索串到了 beta");
+    remove(LCM_FILE);
+    remove(LCM_DIR);
+}

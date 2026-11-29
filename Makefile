@@ -23,7 +23,8 @@ build:
 # 每个工具模块单独 -test 一遍；单独编译时远不到上限。
 test:
 	$(C6C) test
-	@for f in src/lc/verify.c6 src/lc/tools/*.c6; do \
+	@for f in src/lc/verify.c6 src/lc/state.c6 src/lc/monitor.c6 \
+	         src/lc/tools/*.c6; do \
 		echo "== test $$f"; \
 		$(C6C) -I $(C6_ROOT) -I src -test $$f || exit 1; \
 	done

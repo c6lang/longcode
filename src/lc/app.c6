@@ -19,28 +19,44 @@ import lc.tools.fs;
 import lc.tools.search;
 import lc.tools.exec;
 import lc.tools.code;
+import lc.state;
+import lc.verify;
+import lc.monitor;
+import lc.tools.plan;
+import lc.tools.memory;
+import lc.tools.worker;
 
 /* 工具注册表在这里汇总；以后新增 lc.tools.* 只改这一处。 */
-static int!error lcapp_register_tools(LcRegistry *reg)
+static int!error lcapp_register_tools(LcRegistry *reg, LcState *st,
+                                      LcVerify *v, LcMonitor *mon)
 {
     try lcreg_add_builtin(reg);
     try lcfs_add_tools(reg);
     try lcsearch_add_tools(reg);
     try lcex_add_tools(reg);
     try lcc_add_tools(reg);
+    try lcplan_add_tools(reg, st, v);
+    try lcmem_add_tools(reg);
+    try lcw_add_tools(reg, mon);
     return 0;
 }
 
 static int lcapp_demo(LcConfig *c)
 {
     LcRegistry reg = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
 
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
     printf("%s %s\n", LC_PROGRAM, LC_VERSION);
     printf("%s\n", f"workspace = {c->workspace.s}");
     printf("%s\n", f"base_url  = {c->base_url.s}");
     printf("%s\n", f"model     = {c->model.s}");
     printf("%s\n", f"max_steps = {c->max_steps}");
-    lcapp_register_tools(&reg) catch e {
+    lcapp_register_tools(&reg, &st, &v, &mon) catch e {
         fprintf(stderr, "%s\n", f"longcode: {e.msg}");
         return 2;
     };
