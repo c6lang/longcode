@@ -27,8 +27,9 @@ import lc.llm;
 import lc.session;
 
 enum Error {
-    LCAGENT_ESTEP = 1,   /* 步数用尽 */
-    LCAGENT_EINIT = 2,   /* 循环参数缺失 */
+    LCAGENT_ESTEP = 1,      /* 步数用尽 */
+    LCAGENT_EINIT = 2,      /* 循环参数缺失 */
+    LCAGENT_ECONFIRM = 3,   /* 未确认，拒绝执行/写入 */
 };
 
 struct LcAgent {
@@ -40,6 +41,7 @@ struct LcAgent {
     LcSession *sess;
     Arena *a;
     int max_steps;
+    int confirmed;      /* 1 = 用户已确认计划 */
 };
 
 static int lcag_is_write(Str name)
@@ -52,6 +54,15 @@ static int lcag_is_check(Str name)
 {
     return name.eq(SS("run")) || name.eq(SS("build"))
         || name.eq(SS("test"));
+}
+
+/* discuss 阶段只允许读/问/计划/待办；写、执行、提交都要先确认。 */
+static int lcag_needs_confirm(Str name)
+{
+    return lcag_is_write(name) || lcag_is_check(name)
+        || name.eq(SS("git_commit"))
+        || name.eq(SS("spawn_worker"))
+        || name.eq(SS("worker_stop"));
 }
 
 static void lcag_log(LcAgent *ag, Str kind, Str detail)
@@ -78,6 +89,12 @@ int!error lcagent_run(LcAgent *ag)
                 return 0;
             return e;
         };
+        if (!ag->confirmed && lcag_needs_confirm(call.name)) {
+            lcag_log(ag, SS("blocked"), call.name);
+            ag->a->reset();
+            return err(LCAGENT_ECONFIRM,
+                       "计划待确认：加 --yes 或按 y 后才能写入/执行");
+        }
         lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
             lcag_log(ag, SS("tool_error"), e.msg);
             ag->a->reset();
@@ -144,10 +161,22 @@ test "mock 垂直切片：写文件、验收、done" {
     ag.sess = &sess;
     ag.a = &a;
     ag.max_steps = 8;
+    ag.confirmed = 0;
+    lcagent_run(&ag) catch e {
+        if (e.id != LCAGENT_ECONFIRM)
+            return err(3, "未确认的错误码不对");
+        goto confirmed;
+    };
+    return err(9, "未确认却跑完了");
+
+confirmed:
+    if (lcv_ready(&v))
+        return err(10, "还没跑验收，证据不应齐全");
+    ag.confirmed = 1;
     try lcagent_run(&ag);
 
     if (!lcv_ready(&v))
-        return err(3, "跑完后证据不齐");
+        return err(4, "跑完后证据不齐");
     snprintf(proof, sizeof proof, "%s/agent-proof.txt", dir);
     f = fopen(proof, "rb");
     if (f == 0)

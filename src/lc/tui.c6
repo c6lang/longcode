@@ -54,6 +54,8 @@ void lctui_draw(LcTui *t, FILE *out)
                                       : SS("（还没写）"));
     lctui_line(out, SS("证据"),
                lcv_ready(ag->v) ? SS("齐全") : SS("缺验收证据"));
+    fprintf(out, "  确认 %s\n",
+            ag->confirmed ? "已确认，可以开工" : "待确认（按 y）");
     fprintf(out, "  待办 %d 条：\n", ag->st->ntodos);
     for (i = 0; i < ag->st->ntodos; i++) {
         Str st = lcst_status_name(ag->st->todos[i].status);
@@ -67,7 +69,7 @@ void lctui_draw(LcTui *t, FILE *out)
     if (t->last.s.len > 0)
         lctui_line(out, SS("最近"), t->last);
     fprintf(out, "────────────────────────────────────────\n");
-    fprintf(out, "  r 跑一轮   q 退出\n");
+    fprintf(out, "  y 确认计划   r 跑一轮   q 退出\n");
 }
 
 async int lctui_loop(void *vp)
@@ -86,7 +88,16 @@ async int lctui_loop(void *vp)
             t->quit = 1;
             break;
         }
+        if (c == 'y' || c == 'Y') {
+            t->ag->confirmed = 1;
+            t->last = SS("已确认计划");
+            continue;
+        }
         if (c == 'r' || c == 'R') {
+            if (!t->ag->confirmed) {
+                t->last = SS("先按 y 确认计划");
+                continue;
+            }
             lcagent_run(t->ag) catch e {
                 t->last = e.msg;
                 goto drawn;

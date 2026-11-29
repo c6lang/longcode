@@ -173,7 +173,7 @@ v0 已用 `co` 起一个 `async` 任务，在 `await c6_io(0, EV_READ)` 上等�
 
 - **P0**（当前）：骨架、CLI、静态交付判据、设计定稿；
 - **P1**：工具注册表 + 文件/补丁/搜索/run + mock LLM + headless 自主回合 ✅；
-- **P2**：C6 async TUI v0 + 验证闸门 ✅；确认闸门、git 提交待接；
+- **P2**：C6 async TUI v0 + 验证闸门 + 确认闸门（--yes / y）✅；git 提交待接；
 - **P3**：HTTPS/CONNECT + TLS、会话恢复、流式 SSE；
 - **P3**：会话 JSONL/恢复、项目记忆、worktree 隔离；
 - **P4**：监工模式（worker profile、事件驱动、台账、认领）；

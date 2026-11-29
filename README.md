@@ -10,8 +10,8 @@
 ## 状态
 
 0.1.0：CLI、配置、27 个工具、mock 与 OpenAI 兼容 HTTP 模型客户端、
-自主回合循环、JSONL 会话日志、C6 async TUI v0 已经落地；headless 垂直
-切片与 HTTP/代理均端到端跑通。HTTPS/CONNECT 传输与会话恢复待做。
+自主回合循环、确认闸门、JSONL 会话日志、C6 async TUI v0 已经落地；
+headless 垂直切片与 HTTP/代理均端到端跑通。HTTPS/CONNECT 传输待做。
 
 ## 构建
 
@@ -22,7 +22,8 @@ make build          # 产物 build/longcode
 make test           # 跑所有 test "..." { } 块
 make link-audit     # 交付判据：单文件、无 NEEDED、无 PT_INTERP
 make run ARGS="--demo"
-make run ARGS="--headless \"写个证明\""   # 跑一轮自主回合
+make run ARGS="--headless \"写个证明\""          # 只讨论，打印计划后退出 3
+make run ARGS="--headless --yes \"写个证明\""    # 确认后跑完自主回合
 make run                                   # 进 async TUI（r 跑，q 退）
 ```
 

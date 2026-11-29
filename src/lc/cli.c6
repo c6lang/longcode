@@ -29,11 +29,12 @@ enum Error {
 int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
                      int *action)
 {
-    ArgSpec specs[4] = {
+    ArgSpec specs[5] = {
         { { S("--version") }, 0, 0 },
         { { S("--headless") }, 0, 0 },
         { { S("--demo") }, 0, 0 },
         { { S("--provider") }, 0, 1 },
+        { { S("--yes") }, 0, 0 },
     };
     Args a = args_open(argc, argv);
     Arg arg = { 0 };
@@ -41,7 +42,7 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
     lcfg_defaults(c);
     try lcfg_from_env(c);
 
-    while (a.next(specs, 4, &arg) == 1) {
+    while (a.next(specs, 5, &arg) == 1) {
         if (arg.kind == ARG_POSITIONAL) {
             c->task = arg.name;
             continue;
@@ -55,6 +56,8 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
             *mode = LC_MODE_DEMO;
         } else if (arg.spec == 3) {
             c->provider = arg.value;
+        } else if (arg.spec == 4) {
+            c->yes = 1;
         }
     }
     if (a.err != ARG_OK)
@@ -68,10 +71,11 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
 int lcli_usage(void)
 {
     fprintf(stderr, "%s\n",
-            f"用法: longcode [--headless|--demo] [--provider NAME] \"需求\"");
+            f"用法: longcode [--headless|--demo] [--provider NAME] [--yes] \"需求\"");
     fprintf(stderr, "%s\n", f"  --headless  非交互跑一次任务（CI/测试）");
     fprintf(stderr, "%s\n", f"  --demo      打印配置与工具，不联网");
     fprintf(stderr, "%s\n", f"  --provider  选 longcode.yaml 里的供应商");
+    fprintf(stderr, "%s\n", f"  --yes       已确认计划（headless 必需）");
     return 2;
 }
 
@@ -85,11 +89,13 @@ test "位置参数进 task" {
     LcConfig c = { 0 };
     int mode = LC_MODE_TUI;
     int action = LC_ACTION_RUN;
-    char *argv[3] = { "longcode", "--headless", "修复登录页" };
+    char *argv[4] = { "longcode", "--headless", "--yes", "修复登录页" };
 
     /* 直接构造 argv，绕开真实的环境变量（测试只验解析形状）。 */
     lcfg_defaults(&c);
-    try lcli_parse(&c, 3, argv, &mode, &action);
+    try lcli_parse(&c, 4, argv, &mode, &action);
+    if (c.yes != 1)
+        return err(3, "--yes 没进配置");
     if (mode != LC_MODE_HEADLESS)
         return err(1, "--headless 没切到 headless");
     if (!c.task.eq(SS("修复登录页")))
