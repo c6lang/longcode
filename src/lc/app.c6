@@ -184,9 +184,11 @@ static int lcapp_tui(LcConfig *c)
     ag.interactive = 1;
     tui.ag = &ag;
     tui.cfg = c;
-    tui.task = c->task;
+    tui.in_fd = 0;
+    tui.out_fd = 1;
     co lctui_loop(&tui);
     __c6_co_run();
+    lctui_finish(&tui);
     lcsess_close(&sess);
     return 0;
 }

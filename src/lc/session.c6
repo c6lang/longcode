@@ -1,8 +1,14 @@
-/* lc/session —— 会话事件日志（JSONL）。
+/* lc/session —— 会话事件日志（JSONL）+ 给 TUI 的状态快照。
  *
  * 一行一个事件：`{"seq":N,"kind":"tool","detail":"..."}`。日志只追加，
  * 用于崩溃后复盘；恢复逻辑（读回最近任务）后面再做。detail 里的引号、
  * 反斜杠和换行压成空格，保证一行仍是合法 JSON。
+ *
+ * 另外两件事：
+ *   - 最近 `LCSESS_RING` 条事件在内存里留一个环，供状态快照投影；
+ *   - `lcsess_state()` 把 goal/plan/待办/证据/worker/事件环写成
+ *     `.longcode/state.json`（先写 .tmp 再 rename，父进程永远读到完整
+ *     JSON）。TUI 跑在 fork 出来的父进程里，靠这份快照显示子进程进度。
  */
 module lc.session;
 
@@ -15,23 +21,44 @@ module lc.session;
 
 import std.core.types;
 import std.text.str;
+import std.data.json;
 import std.os.fs;
 import lc.state;
+import lc.verify;
+import lc.monitor;
 
 enum Error {
     LCSESS_EOPEN = 1,      /* 日志/目录打不开 */
     LCSESS_EWRITE = 2,     /* 写日志失败 */
+    LCSESS_ESTATE = 3,     /* 状态快照写失败/放不下 */
 };
 
 #define LCSESS_DIR   ".longcode"
 #define LCSESS_FILE  "session.jsonl"
+#define LCSESS_STATE "state.json"
 #define LCSESS_PATH  512
 #define LCSESS_DETAIL 1024
+#define LCSESS_RING  64
+#define LCSESS_RING_KIND 32
+#define LCSESS_RING_DETAIL 512
+#define LCSESS_STATE_MAX 131072
+#define LCSESS_ESC_MAX 4096
+
+struct LcSessEvent {
+    int seq;
+    char kind[LCSESS_RING_KIND];
+    char detail[LCSESS_RING_DETAIL];
+};
 
 struct LcSession {
     FILE *f;
     int seq;
     char path[LCSESS_PATH];
+    char state_path[LCSESS_PATH];
+    LcSessEvent ring[LCSESS_RING];
+    int ring_start;
+    int ring_n;
+    char state_buf[LCSESS_STATE_MAX];
 };
 
 static void lcsess_clean(Str in, char *out, int cap)
@@ -72,6 +99,8 @@ int!error lcsess_open(LcSession *s, Str workspace)
         return err(LCSESS_EOPEN, "会话为空");
     s->f = 0;
     s->seq = 0;
+    s->ring_start = 0;
+    s->ring_n = 0;
     try lcsess_base(workspace, base, (int)sizeof base);
     snprintf(dir, sizeof dir, "%s/%s", base, LCSESS_DIR);
     fs_mkdir_p(dir, 0755) catch e {
@@ -80,10 +109,26 @@ int!error lcsess_open(LcSession *s, Str workspace)
     };
 mkdir_done:
     snprintf(s->path, sizeof s->path, "%s/%s", dir, LCSESS_FILE);
+    snprintf(s->state_path, sizeof s->state_path, "%s/%s", dir,
+             LCSESS_STATE);
     s->f = fopen(s->path, "ab");
     if (s->f == 0)
         return err(LCSESS_EOPEN, "会话日志打不开");
     return 0;
+}
+
+/* state.json 的绝对/相对路径；没打开过会话返回 0。 */
+int lcsess_state_path(LcSession *s, char *out, int cap)
+{
+    int n = 0;
+
+    if (!s || !out || cap <= 0 || s->state_path[0] == 0)
+        return 0;
+    n = (int)strlen(s->state_path);
+    if (n >= cap)
+        return 0;
+    memcpy(out, s->state_path, (size_t)n + 1);
+    return 1;
 }
 
 /* 从一行 JSONL 里抠出 task 事件的 detail（写入时已把引号压成空格）。 */
@@ -135,6 +180,7 @@ int!error lcsess_recover(LcSession *s, LcState *st)
 int!error lcsess_event(LcSession *s, Str kind, Str detail)
 {
     char clean[LCSESS_DETAIL] = { 0 };
+    int idx = 0;
 
     if (s == 0 || s->f == 0)
         return err(LCSESS_EWRITE, "会话日志没有打开");
@@ -143,7 +189,204 @@ int!error lcsess_event(LcSession *s, Str kind, Str detail)
                 s->seq, kind.s.len, kind.s.data, clean) < 0)
         return err(LCSESS_EWRITE, "会话日志写入失败");
     fflush(s->f);
+    if (s->ring_n < LCSESS_RING) {
+        idx = (s->ring_start + s->ring_n) % LCSESS_RING;
+        s->ring_n++;
+    } else {
+        idx = s->ring_start;
+        s->ring_start = (s->ring_start + 1) % LCSESS_RING;
+    }
+    s->ring[idx].seq = s->seq;
+    snprintf(s->ring[idx].kind, sizeof s->ring[idx].kind, "%.*s",
+             kind.s.len, kind.s.data);
+    snprintf(s->ring[idx].detail, sizeof s->ring[idx].detail, "%s", clean);
     s->seq++;
+    return 0;
+}
+
+/* ---- state.json 写出 ---- */
+
+struct LcSessJw {
+    char *p;
+    int cap;
+    int n;
+    int over;
+};
+
+static void lcsess_jw_raw(LcSessJw *w, const char *s)
+{
+    int k = 0;
+
+    if (!w || w->over)
+        return;
+    k = (int)strlen(s);
+    if (w->n + k >= w->cap) {
+        w->over = 1;
+        return;
+    }
+    memcpy(w->p + w->n, s, (size_t)k);
+    w->n += k;
+    w->p[w->n] = 0;
+}
+
+static void lcsess_jw_int(LcSessJw *w, int v)
+{
+    char b[24] = { 0 };
+
+    snprintf(b, sizeof b, "%d", v);
+    lcsess_jw_raw(w, b);
+}
+
+static void lcsess_jw_key(LcSessJw *w, const char *key)
+{
+    lcsess_jw_raw(w, "\"");
+    lcsess_jw_raw(w, key);
+    lcsess_jw_raw(w, "\":");
+}
+
+static void lcsess_jw_str(LcSessJw *w, Str s)
+{
+    char esc[LCSESS_ESC_MAX] = { 0 };
+    int k = 0;
+
+    if (!w || w->over)
+        return;
+    k = json_escape(s, esc, (int)sizeof esc);
+    if (k < 0) {
+        w->over = 1;
+        return;
+    }
+    lcsess_jw_raw(w, "\"");
+    if (w->over || w->n + k + 1 >= w->cap) {
+        w->over = 1;
+        return;
+    }
+    memcpy(w->p + w->n, esc, (size_t)k);
+    w->n += k;
+    w->p[w->n] = 0;
+    lcsess_jw_raw(w, "\"");
+}
+
+static void lcsess_jw_todos(LcSessJw *w, LcState *st)
+{
+    int i = 0;
+
+    lcsess_jw_key(w, "todos");
+    lcsess_jw_raw(w, "[");
+    for (i = 0; st != 0 && i < st->ntodos; i++) {
+        if (i > 0)
+            lcsess_jw_raw(w, ",");
+        lcsess_jw_raw(w, "{");
+        lcsess_jw_key(w, "text");
+        lcsess_jw_str(w, st->todos[i].text);
+        lcsess_jw_raw(w, ",");
+        lcsess_jw_key(w, "status");
+        lcsess_jw_str(w, lcst_status_name(st->todos[i].status));
+        lcsess_jw_raw(w, "}");
+    }
+    lcsess_jw_raw(w, "]");
+}
+
+static void lcsess_jw_workers(LcSessJw *w, LcMonitor *mon)
+{
+    int i = 0;
+
+    lcsess_jw_key(w, "workers");
+    lcsess_jw_raw(w, "[");
+    for (i = 0; mon != 0 && i < mon->n; i++) {
+        if (i > 0)
+            lcsess_jw_raw(w, ",");
+        lcsess_jw_raw(w, "{");
+        lcsess_jw_key(w, "id");
+        lcsess_jw_int(w, mon->workers[i].id);
+        lcsess_jw_raw(w, ",");
+        lcsess_jw_key(w, "state");
+        lcsess_jw_int(w, mon->workers[i].state);
+        lcsess_jw_raw(w, ",");
+        lcsess_jw_key(w, "task");
+        lcsess_jw_str(w, mon->workers[i].task);
+        lcsess_jw_raw(w, "}");
+    }
+    lcsess_jw_raw(w, "]");
+}
+
+static void lcsess_jw_events(LcSessJw *w, LcSession *s)
+{
+    int i = 0;
+
+    lcsess_jw_key(w, "events");
+    lcsess_jw_raw(w, "[");
+    for (i = 0; i < s->ring_n; i++) {
+        LcSessEvent *e = &s->ring[(s->ring_start + i) % LCSESS_RING];
+
+        if (i > 0)
+            lcsess_jw_raw(w, ",");
+        lcsess_jw_raw(w, "{");
+        lcsess_jw_key(w, "seq");
+        lcsess_jw_int(w, e->seq);
+        lcsess_jw_raw(w, ",");
+        lcsess_jw_key(w, "kind");
+        lcsess_jw_str(w, str(e->kind));
+        lcsess_jw_raw(w, ",");
+        lcsess_jw_key(w, "detail");
+        lcsess_jw_str(w, str(e->detail));
+        lcsess_jw_raw(w, "}");
+    }
+    lcsess_jw_raw(w, "]");
+}
+
+/* 把当前状态写成 state.json（先 .tmp 再 rename）。TUI 父进程读它。 */
+int!error lcsess_state(LcSession *s, LcState *st, LcVerify *v,
+                       LcMonitor *mon)
+{
+    LcSessJw w = { 0 };
+    char tmp[LCSESS_PATH + 8] = { 0 };
+    FILE *f = 0;
+    size_t put = 0;
+
+    if (!s || !st || s->state_path[0] == 0)
+        return err(LCSESS_ESTATE, "会话状态路径为空");
+    w.p = s->state_buf;
+    w.cap = (int)sizeof s->state_buf;
+    w.n = 0;
+    w.p[0] = 0;
+    lcsess_jw_raw(&w, "{");
+    lcsess_jw_key(&w, "goal");
+    lcsess_jw_str(&w, st->goal);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_key(&w, "plan");
+    lcsess_jw_str(&w, st->plan);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_key(&w, "answer");
+    lcsess_jw_str(&w, st->answer);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_key(&w, "ask");
+    lcsess_jw_str(&w, st->question);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_key(&w, "evidence");
+    lcsess_jw_int(&w, lcv_ready(v));
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_todos(&w, st);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_workers(&w, mon);
+    lcsess_jw_raw(&w, ",");
+    lcsess_jw_events(&w, s);
+    lcsess_jw_raw(&w, "}");
+    if (w.over)
+        return err(LCSESS_ESTATE, "状态快照放不下");
+    snprintf(tmp, sizeof tmp, "%s.tmp", s->state_path);
+    f = fopen(tmp, "wb");
+    if (f == 0)
+        return err(LCSESS_ESTATE, "状态快照打不开");
+    put = fwrite(w.p, 1, (size_t)w.n, f);
+    if (fclose(f) != 0 || put != (size_t)w.n) {
+        (void)remove(tmp);
+        return err(LCSESS_ESTATE, "状态快照写失败");
+    }
+    if (rename(tmp, s->state_path) != 0) {
+        (void)remove(tmp);
+        return err(LCSESS_ESTATE, "状态快照改名失败");
+    }
     return 0;
 }
 
@@ -199,3 +442,80 @@ test "追加事件并恢复最后一次任务" {
     if (lines != 3)
         return err(3, "日志行数不对");
 }
+
+test "状态快照：JSON 可解析、事件环按序、原子替换" {
+    LcSession s = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    char dir[128] = { 0 };
+    char path[256] = { 0 };
+    char text[8192] = { 0 };
+    FILE *f = 0;
+    int n = 0;
+
+    snprintf(dir, sizeof dir, "/tmp/lcsnap-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    try lcsess_open(&s, str(dir));
+    try lcst_set_goal(&st, SS("写个证明"));
+    try lcst_set_plan(&st, SS("1. 写文件\n2. 跑测试"));
+    try lcst_set_question(&st, SS("验收命令用哪个？"));
+    try lcst_add_todo(&st, SS("读仓库"), TODO_DOING);
+    try lcmon_add(&mon, SS("跑测试"));
+    try lcsess_event(&s, SS("task"), SS("写个证明"));
+    try lcsess_event(&s, SS("run"), SS("make test"));
+    try lcsess_state(&s, &st, &v, &mon);
+    if (!lcsess_state_path(&s, path, sizeof path))
+        return err(1, "状态快照路径为空");
+    f = fopen(path, "rb");
+    if (f == 0)
+        return err(2, "状态快照没生成");
+    n = (int)fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    if (n <= 0)
+        return err(3, "状态快照是空的");
+    {
+        static u8 abuf[65536];
+        Arena a = arena_make(abuf, sizeof abuf);
+        Json doc = { 0 };
+        Str goal = { 0 };
+        Str ask = { 0 };
+
+        doc = try json_parse(&a, str(text));
+        goal = doc.get_str("goal", "");
+        ask = doc.get_str("ask", "");
+        if (goal.s.len == 0)
+            return err(4, "快照里没有 goal");
+        if (ask.s.len == 0)
+            return err(5, "快照里没有 ask");
+        if (doc.get("todos") == 0 || doc.get("todos")->count() != 1)
+            return err(6, "快照里没有待办");
+        if (doc.get("workers") == 0 || doc.get("workers")->count() != 1)
+            return err(7, "快照里没有 worker");
+        if (doc.get("events") == 0 || doc.get("events")->count() != 2)
+            return err(8, "事件环数量不对");
+        if ((int)doc.get("events")->at(0)->get_num("seq", -1) != 0)
+            return err(9, "事件环首条序号不对");
+    }
+    /* 再写一次：旧的 state.json 被原子替换，不留 .tmp */
+    try lcsess_state(&s, &st, &v, &mon);
+    snprintf(path, sizeof path, "%s/%s/%s.tmp", dir, LCSESS_DIR,
+             LCSESS_STATE);
+    f = fopen(path, "rb");
+    if (f != 0) {
+        fclose(f);
+        return err(10, "临时文件没有清掉");
+    }
+    lcsess_close(&s);
+    snprintf(path, sizeof path, "%s/%s/%s", dir, LCSESS_DIR, LCSESS_STATE);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/%s/%s", dir, LCSESS_DIR, LCSESS_FILE);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/%s", dir, LCSESS_DIR);
+    (void)rmdir(path);
+    (void)rmdir(dir);
+}
+

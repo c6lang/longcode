@@ -1,0 +1,386 @@
+/* lc/tui/model —— 转录条目环 + state.json 投影。
+ *
+ * TUI 父进程不共享子进程内存：子进程每步把状态快照原子写到
+ * `.longcode/state.json`，这里读它并投影成视图要的两样东西：
+ *
+ *   - `LcSnapshot`：goal / plan / ask / 待办 / worker / 证据；
+ *   - `LcTranscript`：会话事件环里 `seq > last_seq` 的新事件，按 kind
+ *     折成 USER / ASSIST / TOOL / ERR / WARN / OK / NOTICE 七类。
+ *
+ * 去重靠事件序号：同一份快照读两遍不会重复追加。快照解析失败（子进程
+ * 正在 rename、旧文件、被截断）保留上一次成功的结果，不把半截 JSON
+ * 画上屏。外来字节都过 `lctx_clean`，条目正文里不会有 ESC/NUL。
+ */
+module lc.tui.model;
+
+#include <stdio.h>
+#include <string.h>
+
+import std.core.types;
+import std.text.str;
+import std.core.mem;
+import std.data.json;
+import lc.tui.text;
+
+#define LCTM_ENTRIES 256
+#define LCTM_ENTRY_TEXT 640
+#define LCTM_TODOS 32
+#define LCTM_TODO_TEXT 160
+#define LCTM_WORKERS 16
+#define LCTM_WORKER_TEXT 160
+#define LCTM_GOAL 512
+#define LCTM_PLAN 4096
+#define LCTM_ASK 512
+#define LCTM_STATE_MAX 65536
+#define LCTM_FILE_MAX 65536
+#define LCTM_CLEAN_MAX 4096
+
+enum LcEntryKind {
+    LCTM_USER = 0,
+    LCTM_ASSIST = 1,
+    LCTM_TOOL = 2,
+    LCTM_NOTICE = 3,
+    LCTM_ERR = 4,
+    LCTM_WARN = 5,
+    LCTM_OK = 6,
+};
+
+struct LcEntry {
+    int kind;
+    int seq;                      /* >= 0 会话事件；-1 本地 notice */
+    char text[LCTM_ENTRY_TEXT];
+};
+
+struct LcTranscript {
+    LcEntry e[LCTM_ENTRIES];
+    int start;
+    int n;
+};
+
+struct LcTodoView {
+    char text[LCTM_TODO_TEXT];
+    int status;
+};
+
+struct LcWorkerView {
+    int id;
+    int state;
+    char text[LCTM_WORKER_TEXT];
+};
+
+struct LcSnapshot {
+    char goal[LCTM_GOAL];
+    char plan[LCTM_PLAN];
+    char ask[LCTM_ASK];
+    int evidence;
+    LcTodoView todos[LCTM_TODOS];
+    int ntodos;
+    LcWorkerView workers[LCTM_WORKERS];
+    int nworkers;
+    int valid;
+};
+
+struct LcModel {
+    LcTranscript tr;
+    LcSnapshot snap;
+    int last_seq;
+    int events_seen;
+    char file_buf[LCTM_FILE_MAX];
+    u8 arena_buf[LCTM_STATE_MAX];
+};
+
+void lctm_init(LcModel *m)
+{
+    if (!m)
+        return;
+    memset(m, 0, sizeof *m);
+    m->last_seq = -1;
+}
+
+/* 清洗 + 截断后写进定长字段。 */
+static void lctm_copy(char *dst, int cap, Str s)
+{
+    char clean[LCTM_CLEAN_MAX] = { 0 };
+    int n = 0;
+
+    if (!dst || cap <= 0)
+        return;
+    dst[0] = 0;
+    if (s.s.len <= 0)
+        return;
+    n = lctx_clean(s, clean, (int)sizeof clean);
+    if (n >= cap)
+        n = cap - 1;
+    if (n > 0)
+        memcpy(dst, clean, (size_t)n);
+    dst[n] = 0;
+}
+
+/* 追加一条转录；环满丢最老。 */
+void lctm_add(LcModel *m, int kind, int seq, Str text)
+{
+    int idx = 0;
+
+    if (!m)
+        return;
+    if (m->tr.n < LCTM_ENTRIES) {
+        idx = (m->tr.start + m->tr.n) % LCTM_ENTRIES;
+        m->tr.n++;
+    } else {
+        idx = m->tr.start;
+        m->tr.start = (m->tr.start + 1) % LCTM_ENTRIES;
+    }
+    m->tr.e[idx].kind = kind;
+    m->tr.e[idx].seq = seq;
+    if (seq > m->last_seq)
+        m->last_seq = seq;
+    lctm_copy(m->tr.e[idx].text, LCTM_ENTRY_TEXT, text);
+}
+
+/* 子进程 stdout/stderr 之类，本地 notice（不占事件序号）。 */
+void lctm_notice(LcModel *m, Str text)
+{
+    lctm_add(m, LCTM_NOTICE, -1, text);
+}
+
+/* 事件 kind + detail -> 转录条目。 */
+static void lctm_event(LcModel *m, Str kind, Str detail)
+{
+    char line[LCTM_ENTRY_TEXT] = { 0 };
+    int ek = LCTM_TOOL;
+
+    if (kind.eq(SS("task")) || kind.eq(SS("answer")))
+        ek = LCTM_USER;
+    else if (kind.eq(SS("ask")))
+        ek = LCTM_ASSIST;
+    else if (kind.eq(SS("blocked")))
+        ek = LCTM_WARN;
+    else if (kind.eq(SS("confirmed")) || kind.eq(SS("done")))
+        ek = LCTM_OK;
+    else if (kind.eq(SS("tool_error")))
+        ek = LCTM_ERR;
+    if (ek == LCTM_USER || ek == LCTM_ASSIST || ek == LCTM_WARN
+        || ek == LCTM_OK || ek == LCTM_ERR) {
+        snprintf(line, sizeof line, "%.*s", detail.s.len, detail.s.data);
+    } else {
+        snprintf(line, sizeof line, "%.*s · %.*s",
+                 kind.s.len, kind.s.data, detail.s.len, detail.s.data);
+    }
+    lctm_add(m, ek, m->last_seq, str(line));
+}
+
+static Json *lctm_get(Json *doc, const char *key)
+{
+    if (!doc || doc->get(key) == 0)
+        return 0;
+    return doc->get(key);
+}
+
+static void lctm_load_todos(LcModel *m, Json *doc)
+{
+    Json *arr = lctm_get(doc, "todos");
+    int i = 0;
+
+    m->snap.ntodos = 0;
+    if (!arr)
+        return;
+    for (i = 0; i < arr->count() && i < LCTM_TODOS; i++) {
+        Json *it = arr->at(i);
+        Str text = { 0 };
+        Str st = { 0 };
+
+        if (!it)
+            break;
+        text = it->get_str("text", "");
+        st = it->get_str("status", "");
+        lctm_copy(m->snap.todos[i].text, LCTM_TODO_TEXT, text);
+        if (st.eq(SS("done")))
+            m->snap.todos[i].status = 2;
+        else if (st.eq(SS("doing")))
+            m->snap.todos[i].status = 1;
+        else
+            m->snap.todos[i].status = 0;
+        m->snap.ntodos++;
+    }
+}
+
+static void lctm_load_workers(LcModel *m, Json *doc)
+{
+    Json *arr = lctm_get(doc, "workers");
+    int i = 0;
+
+    m->snap.nworkers = 0;
+    if (!arr)
+        return;
+    for (i = 0; i < arr->count() && i < LCTM_WORKERS; i++) {
+        Json *it = arr->at(i);
+
+        if (!it)
+            break;
+        m->snap.workers[i].id = (int)it->get_num("id", 0);
+        m->snap.workers[i].state = (int)it->get_num("state", 0);
+        lctm_copy(m->snap.workers[i].text, LCTM_WORKER_TEXT,
+                  it->get_str("task", ""));
+        m->snap.nworkers++;
+    }
+}
+
+static int lctm_load_events(LcModel *m, Json *doc)
+{
+    Json *arr = lctm_get(doc, "events");
+    int i = 0;
+    int added = 0;
+
+    if (!arr)
+        return 0;
+    for (i = 0; i < arr->count(); i++) {
+        Json *it = arr->at(i);
+        int seq = 0;
+        Str kind = { 0 };
+        Str detail = { 0 };
+
+        if (!it)
+            break;
+        seq = (int)it->get_num("seq", -1);
+        if (seq <= m->last_seq)
+            continue;
+        kind = it->get_str("kind", "");
+        detail = it->get_str("detail", "");
+        m->last_seq = seq;
+        lctm_event(m, kind, detail);
+        m->events_seen++;
+        added++;
+    }
+    return added;
+}
+
+/* 读 state.json 并投影；返回新增条目数，-1 = 解析失败（保留旧状态），
+ * 0 = 文件不存在/没有新事件（静默）。 */
+int lctm_load_state(LcModel *m, const char *path)
+{
+    FILE *f = 0;
+    int n = 0;
+    Arena a = { 0 };
+    Json doc = { 0 };
+    Json *ev = 0;
+    int added = 0;
+
+    if (!m || !path || path[0] == 0)
+        return 0;
+    f = fopen(path, "rb");
+    if (f == 0)
+        return 0;
+    n = (int)fread(m->file_buf, 1, sizeof m->file_buf - 1, f);
+    fclose(f);
+    if (n <= 0)
+        return 0;
+    m->file_buf[n] = 0;
+    a = arena_make(m->arena_buf, sizeof m->arena_buf);
+    doc = json_parse(&a, str(m->file_buf)) catch e {
+        (void)e;
+        return -1;
+    };
+    lctm_copy(m->snap.goal, LCTM_GOAL, doc.get_str("goal", ""));
+    lctm_copy(m->snap.plan, LCTM_PLAN, doc.get_str("plan", ""));
+    lctm_copy(m->snap.ask, LCTM_ASK, doc.get_str("ask", ""));
+    m->snap.evidence = (int)doc.get_num("evidence", 0);
+    m->snap.valid = 1;
+    lctm_load_todos(m, &doc);
+    lctm_load_workers(m, &doc);
+    ev = lctm_get(&doc, "events");
+    if (ev != 0 && ev->count() > 0)
+        added = lctm_load_events(m, &doc);
+    return added;
+}
+
+/* ==== 测试 ==== */
+
+static int lctm_write(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    int n = 0;
+
+    if (f == 0)
+        return 0;
+    n = (int)fwrite(text, 1, strlen(text), f);
+    fclose(f);
+    return n > 0;
+}
+
+test "转录环：满员丢最老，notice 不占序号" {
+    static LcModel m;
+    int i = 0;
+
+    lctm_init(&m);
+    for (i = 0; i < LCTM_ENTRIES + 10; i++) {
+        char line[32] = { 0 };
+
+        snprintf(line, sizeof line, "e%d", i);
+        lctm_add(&m, LCTM_TOOL, i, str(line));
+    }
+    if (m.tr.n != LCTM_ENTRIES)
+        return err(1, "环容量不对");
+    if (!str(m.tr.e[m.tr.start].text).eq(str("e10")))
+        return err(2, "最老条目没被丢掉");
+    lctm_notice(&m, SS("hello"));
+    if (m.tr.e[(m.tr.start + m.tr.n - 1) % LCTM_ENTRIES].seq != -1)
+        return err(3, "notice 不该占事件序号");
+}
+
+test "state.json 投影：目标/计划/待办/证据/worker/事件" {
+    static LcModel m;
+    const char *path = "/tmp/lctm-state.json";
+    const char *json =
+        "{\"goal\":\"写个证明\",\"plan\":\"1. 写\\n2. 测\","
+        "\"ask\":\"用哪个命令？\",\"evidence\":1,"
+        "\"todos\":[{\"text\":\"读仓库\",\"status\":\"done\"},"
+        "{\"text\":\"写测试\",\"status\":\"doing\"}],"
+        "\"workers\":[{\"id\":3,\"state\":0,\"task\":\"跑测试\"}],"
+        "\"events\":[{\"seq\":0,\"kind\":\"task\",\"detail\":\"写个证明\"},"
+        "{\"seq\":1,\"kind\":\"write_file\",\"detail\":\"写入 x\"},"
+        "{\"seq\":2,\"kind\":\"tool_error\",\"detail\":\"失败了\"}]}";
+    int added = 0;
+
+    lctm_init(&m);
+    if (!lctm_write(path, json))
+        return err(1, "写夹具失败");
+    added = lctm_load_state(&m, path);
+    if (added != 3)
+        return err(2, "应当新增 3 条事件");
+    if (!str(m.snap.goal).eq(str("写个证明")))
+        return err(3, "goal 投影不对");
+    if (!str(m.snap.plan).contains(str("1. 写")))
+        return err(4, "plan 投影不对");
+    if (!str(m.snap.ask).eq(str("用哪个命令？")))
+        return err(5, "ask 投影不对");
+    if (!m.snap.evidence || m.snap.ntodos != 2 || m.snap.nworkers != 1)
+        return err(6, "状态投影数量不对");
+    if (m.snap.todos[0].status != 2 || m.snap.todos[1].status != 1)
+        return err(7, "待办状态投影不对");
+    if (m.snap.workers[0].id != 3)
+        return err(8, "worker 投影不对");
+    if (m.tr.e[m.tr.start].kind != LCTM_USER)
+        return err(9, "task 应当折成 USER");
+    if (m.tr.e[(m.tr.start + 2) % LCTM_ENTRIES].kind != LCTM_ERR)
+        return err(10, "tool_error 应当折成 ERR");
+    if (lctm_load_state(&m, path) != 0)
+        return err(11, "同一份快照不该重复追加");
+    (void)remove(path);
+}
+
+test "坏 JSON 保留旧状态" {
+    static LcModel m;
+    const char *path = "/tmp/lctm-bad.json";
+
+    lctm_init(&m);
+    lctm_notice(&m, SS("还在"));
+    if (!lctm_write(path, "{\"goal\": \"半截"))
+        return err(1, "写夹具失败");
+    if (lctm_load_state(&m, path) != -1)
+        return err(2, "坏 JSON 应当报 -1");
+    if (m.snap.valid)
+        return err(3, "坏 JSON 不该把状态标成有效");
+    if (m.tr.n != 1)
+        return err(4, "坏 JSON 不该动转录");
+    (void)remove(path);
+}

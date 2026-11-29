@@ -1,0 +1,688 @@
+/* lc/tui/view —— 把模型投影到一帧：布局、面板、输入行、脚注。
+ *
+ * 只读 `LcModel` / 输入串，不碰终端、不读文件、不发 IO：同一份模型和
+ * 尺寸渲染出来的帧完全一样，测试可以只比对纯文本快照。行宽上限由
+ * `lcfr_span` 兜底（超宽截断补 `…`），这里再做一次折行，保证正文不
+ * 丢字、不串行。
+ *
+ * 布局从下往上钉：脚注（1）→ 快捷键提示（≥12 行）→ 信息行（≥10 行）
+ * → 输入行（1）→ 正文字段（剩余）→ 标题 + 分隔线（2）。尺寸不够时按
+ * 优先级先丢提示、再丢信息行；再小由调用方退回行模式。
+ */
+module lc.tui.view;
+
+#include <string.h>
+
+import std.core.types;
+import std.text.str;
+import lc.tui.text;
+import lc.tui.frame;
+import lc.tui.model;
+
+#define LCV_MODE 32
+#define LCV_TIP 200
+#define LCV_WORKSPACE 200
+#define LCV_MODEL 96
+#define LCV_COLS_MAX 512
+#define LCV_LINE_MAX 2048
+
+struct LcView {
+    LcFrame f;
+    int panel;              /* 0 转录 / 1 待办 / 2 worker / 3 帮助 */
+    int scroll;             /* 转录向上翻的行数 */
+    int running;
+    int done;
+    int asked;              /* 已经问过（输入框 placeholder 用） */
+    char mode[LCV_MODE];    /* 非空时覆盖右上角模式 */
+    char tip[LCV_TIP];
+    char workspace[LCV_WORKSPACE];
+    char provider[LCV_MODEL];
+    char model[LCV_MODEL];
+};
+
+static void lcv_copy(char *dst, int cap, Str s)
+{
+    char clean[LCV_LINE_MAX] = { 0 };
+    int n = 0;
+
+    if (!dst || cap <= 0)
+        return;
+    dst[0] = 0;
+    if (s.s.len <= 0)
+        return;
+    n = lctx_clean(s, clean, (int)sizeof clean);
+    if (n >= cap)
+        n = cap - 1;
+    if (n > 0)
+        memcpy(dst, clean, (size_t)n);
+    dst[n] = 0;
+}
+
+void lcview_init(LcView *vw, Str workspace, Str provider, Str model)
+{
+    if (!vw)
+        return;
+    memset(vw, 0, sizeof *vw);
+    lcfr_init(&vw->f, -1, 24, 80, 0);
+    lcv_copy(vw->workspace, LCV_WORKSPACE, workspace);
+    lcv_copy(vw->provider, LCV_MODEL, provider);
+    lcv_copy(vw->model, LCV_MODEL, model);
+}
+
+void lcview_set_tip(LcView *vw, Str tip)
+{
+    if (vw)
+        lcv_copy(vw->tip, LCV_TIP, tip);
+}
+
+void lcview_clear_tip(LcView *vw)
+{
+    if (vw)
+        vw->tip[0] = 0;
+}
+
+/* 信息行在 ≥10 行时显示；提示行在 ≥12 行时显示。 */
+static int lcv_has_info(int rows)
+{
+    return rows >= 10;
+}
+
+static int lcv_has_hints(int rows)
+{
+    return rows >= 12;
+}
+
+int lcview_input_row(LcView *vw)
+{
+    int rows = 0;
+    int info = 0;
+    int hints = 0;
+
+    if (!vw)
+        return 0;
+    rows = vw->f.term_rows;
+    info = lcv_has_info(rows);
+    hints = lcv_has_hints(rows);
+    return rows - 2 - info - hints;
+}
+
+int lcview_body_rows(LcView *vw)
+{
+    int r = 0;
+
+    if (!vw)
+        return 0;
+    r = lcview_input_row(vw) - 2;
+    return r > 0 ? r : 0;
+}
+
+/* 输入框从第 2 列开始（`❯ ` / `? ` 都是两列）。 */
+int lcview_input_col(Str input, int cursor)
+{
+    Str head = { 0 };
+
+    if (cursor < 0)
+        cursor = 0;
+    if (cursor > input.s.len)
+        cursor = input.s.len;
+    head = (Str){ (char[:]){ input.s.data, cursor } };
+    return 2 + lctx_cols(head);
+}
+
+/* 折行后的行数。 */
+static int lcv_wrap_n(Str s, int width)
+{
+    int pos = 0;
+    int n = 0;
+    Str line = { 0 };
+
+    if (s.s.len <= 0 || width <= 0)
+        return 0;
+    while (lctx_line(s, &pos, width, &line))
+        n++;
+    return n;
+}
+
+/* 一条转录 / 待办 / worker 的折行数。 */
+static int lcv_text_n(Str s, int width)
+{
+    int n = lcv_wrap_n(s, width);
+
+    return n > 0 ? n : 1;
+}
+
+static void lcv_rule(LcView *vw)
+{
+    char rule[LCV_COLS_MAX * 3 + 1] = { 0 };
+    int cols = vw->f.cols;
+    int i = 0;
+
+    if (cols <= 0)
+        return;
+    if (cols > LCV_COLS_MAX)
+        cols = LCV_COLS_MAX;
+    for (i = 0; i < cols; i++) {
+        rule[i * 3] = (char)0xE2;
+        rule[i * 3 + 1] = (char)0x94;
+        rule[i * 3 + 2] = (char)0x80;
+    }
+    rule[cols * 3] = 0;
+    lcfr_row(&vw->f, LCS_RULE,
+             (Str){ (char[:]){ rule, cols * 3 } });
+}
+
+static void lcv_header(LcView *vw, int asking)
+{
+    const char *mode = "· 就绪";
+    int mstyle = LCS_DIM;
+    int pad = 0;
+    int cols = vw->f.cols;
+
+    if (vw->mode[0] != 0) {
+        mode = vw->mode;
+        mstyle = LCS_ACCENT;
+    } else if (asking) {
+        mode = "? 等你回答";
+        mstyle = LCS_WARN;
+    } else if (vw->running) {
+        mode = "● 运行中";
+        mstyle = LCS_ACCENT;
+    } else if (vw->done) {
+        mode = "✓ 完成";
+        mstyle = LCS_OK;
+    }
+    lcfr_row(&vw->f, LCS_BOLD, SS(" longcode · 任务控制台"));
+    pad = cols - lctx_cols(SS(" longcode · 任务控制台"))
+        - lctx_cols(str((char *)mode));
+    if (pad < 1) {
+        /* 太窄：只留标题，模式放到下一行也没地方，干脆不画。 */
+        return;
+    }
+    {
+        char spaces[LCV_COLS_MAX + 1] = { 0 };
+
+        if (pad > LCV_COLS_MAX)
+            pad = LCV_COLS_MAX;
+        memset(spaces, ' ', (size_t)pad);
+        lcfr_span(&vw->f, LCS_DEF, (Str){ (char[:]){ spaces, pad } });
+    }
+    lcfr_span(&vw->f, mstyle, str((char *)mode));
+}
+
+/* 正文里的前缀：2 列。 */
+static Str lcv_prefix(int kind)
+{
+    switch (kind) {
+    case LCTM_USER:
+        return SS("▎ ");
+    case LCTM_ASSIST:
+        return SS("? ");
+    case LCTM_TOOL:
+        return SS("✓ ");
+    case LCTM_ERR:
+        return SS("✗ ");
+    case LCTM_WARN:
+        return SS("! ");
+    case LCTM_OK:
+        return SS("✓ ");
+    default:
+        return SS("· ");
+    }
+}
+
+static int lcv_style(int kind)
+{
+    switch (kind) {
+    case LCTM_USER:
+        return LCS_USER;
+    case LCTM_ASSIST:
+        return LCS_ACCENT;
+    case LCTM_TOOL:
+        return LCS_TOOL;
+    case LCTM_ERR:
+        return LCS_ERR;
+    case LCTM_WARN:
+        return LCS_WARN;
+    case LCTM_OK:
+        return LCS_OK;
+    default:
+        return LCS_DIM;
+    }
+}
+
+static LcEntry *lcv_entry(LcModel *m, int i)
+{
+    int idx = 0;
+
+    if (!m || i < 0 || i >= m->tr.n)
+        return 0;
+    idx = (m->tr.start + i) % LCTM_ENTRIES;
+    return &m->tr.e[idx];
+}
+
+/* 转录总行数（含空转录的占位行）。 */
+static int lcv_tr_total(LcModel *m, int width)
+{
+    int i = 0;
+    int total = 0;
+
+    if (!m || m->tr.n <= 0)
+        return 2;
+    for (i = 0; i < m->tr.n; i++) {
+        LcEntry *e = lcv_entry(m, i);
+
+        total += lcv_text_n(str(e->text), width);
+    }
+    return total > 0 ? total : 1;
+}
+
+/* 画转录：scroll = 从底部往上翻的行数。 */
+static void lcv_transcript(LcView *vw, LcModel *m, int body)
+{
+    int width = vw->f.cols - 2;
+    int total = lcv_tr_total(m, width);
+    int start = 0;
+    int skip = 0;
+    int drawn = 0;
+    int i = 0;
+
+    if (width <= 0)
+        return;
+    if (vw->scroll < 0)
+        vw->scroll = 0;
+    if (vw->scroll > total - body)
+        vw->scroll = total - body > 0 ? total - body : 0;
+    start = total - body - vw->scroll;
+    if (start < 0)
+        start = 0;
+    if (!m || m->tr.n <= 0) {
+        lcfr_row(&vw->f, LCS_DIM, SS("  还没有任务。按 r 跑一个，"));
+        lcfr_row(&vw->f, LCS_DIM, SS("  或 ? 看键位。"));
+        return;
+    }
+    skip = start;
+    for (i = 0; i < m->tr.n && drawn < body; i++) {
+        LcEntry *e = lcv_entry(m, i);
+        Str s = str(e->text);
+        int pos = 0;
+        Str line = { 0 };
+        int first = 1;
+
+        if (s.s.len <= 0) {
+            if (skip > 0) {
+                skip--;
+                continue;
+            }
+            lcfr_row(&vw->f, lcv_style(e->kind),
+                     (Str){ (char[:]){ "  ", 2 } });
+            drawn++;
+            continue;
+        }
+        while (lctx_line(s, &pos, width, &line)) {
+            if (skip > 0) {
+                skip--;
+                continue;
+            }
+            if (drawn >= body)
+                break;
+            lcfr_row(&vw->f, lcv_style(e->kind),
+                     first ? lcv_prefix(e->kind) : SS("  "));
+            lcfr_span(&vw->f, LCS_DEF, line);
+            drawn++;
+            first = 0;
+        }
+    }
+}
+
+static void lcv_todos(LcView *vw, LcModel *m, int body)
+{
+    int width = vw->f.cols - 2;
+    int drawn = 0;
+    int i = 0;
+
+    if (width <= 0)
+        return;
+    lcfr_row(&vw->f, LCS_BOLD, SS(" 待办"));
+    drawn++;
+    if (!m || m->snap.ntodos <= 0) {
+        lcfr_row(&vw->f, LCS_DIM, SS("  还没有待办。"));
+        return;
+    }
+    for (i = 0; i < m->snap.ntodos && drawn < body; i++) {
+        const char *mark = "[ ] ";
+        int style = LCS_DEF;
+
+        if (m->snap.todos[i].status == 2) {
+            mark = "[x] ";
+            style = LCS_OK;
+        } else if (m->snap.todos[i].status == 1) {
+            mark = "[~] ";
+            style = LCS_ACCENT;
+        }
+        lcfr_row(&vw->f, style, str((char *)mark));
+        lcfr_span(&vw->f, style, str(m->snap.todos[i].text));
+        drawn++;
+    }
+}
+
+static void lcv_workers(LcView *vw, LcModel *m, int body)
+{
+    int drawn = 0;
+    int i = 0;
+
+    lcfr_row(&vw->f, LCS_BOLD, SS(" worker"));
+    drawn++;
+    if (!m || m->snap.nworkers <= 0) {
+        lcfr_row(&vw->f, LCS_DIM, SS("  没有 worker。"));
+        return;
+    }
+    for (i = 0; i < m->snap.nworkers && drawn < body; i++) {
+        char line[LCV_LINE_MAX] = { 0 };
+        const char *st = "运行";
+
+        if (m->snap.workers[i].state == 1)
+            st = "完成";
+        else if (m->snap.workers[i].state == 2)
+            st = "失败";
+        else if (m->snap.workers[i].state == 3)
+            st = "取消";
+        snprintf(line, sizeof line, "  #%d %s · %s",
+                 m->snap.workers[i].id, st,
+                 m->snap.workers[i].text);
+        lcfr_row(&vw->f, LCS_DEF, str(line));
+        drawn++;
+    }
+}
+
+static void lcv_help(LcView *vw, int body)
+{
+    static const char *lines[] = {
+        " 按键",
+        "  y      确认计划",
+        "  r      让 agent 跑",
+        "  tab    切换 转录 / 待办 / worker",
+        "  ↑↓     滚动正文",
+        "  ctrl-l 整屏重绘",
+        "  ?      帮助",
+        "  q      退出",
+    };
+    int i = 0;
+    int n = (int)(sizeof lines / sizeof lines[0]);
+
+    for (i = 0; i < n && i < body; i++) {
+        int style = i == 0 ? LCS_BOLD : LCS_DEF;
+
+        lcfr_row(&vw->f, style, str((char *)lines[i]));
+    }
+}
+
+/* 输入太长时以光标为锚点开窗，保证光标可见。 */
+static Str lcv_window(Str in, int cursor, int width)
+{
+    int total = 0;
+    int ccol = 0;
+    int left = 0;
+    int i = 0;
+    int w = 0;
+
+    if (cursor < 0)
+        cursor = 0;
+    if (cursor > in.s.len)
+        cursor = in.s.len;
+    total = lctx_cols(in);
+    if (total <= width)
+        return in;
+    ccol = lctx_cols((Str){ (char[:]){ in.s.data, cursor } });
+    left = ccol > width - 1 ? ccol - (width - 1) : 0;
+    while (i < in.s.len) {
+        LcRune r = lctx_rune(in.s.data + i, in.s.len - i);
+        int rw = lctx_width(r.cp);
+
+        if (w + rw > left)
+            break;
+        w += rw;
+        i += r.len;
+    }
+    return (Str){ (char[:]){ in.s.data + i, in.s.len - i } };
+}
+
+static void lcv_input(LcView *vw, Str input, int cursor, int asking)
+{
+    int width = vw->f.cols - 2;
+    Str win = { 0 };
+
+    if (width <= 0)
+        return;
+    lcfr_row(&vw->f, asking ? LCS_WARN : LCS_ACCENT,
+             asking ? SS("? ") : SS("❯ "));
+    if (input.s.len <= 0) {
+        lcfr_span(&vw->f, LCS_DIM,
+                  asking ? SS("回答后回车发送")
+                         : SS("说说要做什么，回车发送"));
+        return;
+    }
+    win = lcv_window(input, cursor, width);
+    lcfr_span(&vw->f, LCS_DEF, win);
+}
+
+static void lcv_info(LcView *vw)
+{
+    char line[LCV_LINE_MAX] = { 0 };
+    const char *provider = vw->provider[0] ? vw->provider : "?";
+    const char *model = vw->model[0] ? vw->model : "?";
+
+    snprintf(line, sizeof line, "讨论 · 完全访问 · %s / %s",
+             provider, model);
+    lcfr_row(&vw->f, LCS_DIM, str(line));
+}
+
+static void lcv_hints(LcView *vw)
+{
+    lcfr_row(&vw->f, LCS_DIM,
+             SS("tab 面板  ↑↓ 滚动  ? 帮助  y 确认  r 运行  q 退出"));
+}
+
+/* 脚注：有 tip 时优先显示 tip，否则显示统计。 */
+static void lcv_footer(LcView *vw, LcModel *m)
+{
+    char line[LCV_LINE_MAX] = { 0 };
+    int done = 0;
+    int i = 0;
+
+    if (vw->tip[0] != 0) {
+        lcfr_row(&vw->f, LCS_WARN, str(vw->tip));
+        return;
+    }
+    if (m) {
+        for (i = 0; i < m->snap.ntodos; i++) {
+            if (m->snap.todos[i].status == 2)
+                done++;
+        }
+    }
+    snprintf(line, sizeof line,
+             "%s · 事件 %d · 待办 %d/%d · worker %d · 证据 %s",
+             vw->workspace[0] ? vw->workspace : ".",
+             m ? m->last_seq + 1 : 0,
+             done, m ? m->snap.ntodos : 0,
+             m ? m->snap.nworkers : 0,
+             m && m->snap.evidence ? "✓" : "…");
+    lcfr_row(&vw->f, LCS_DIM, str(line));
+}
+
+void lcview_render(LcView *vw, LcModel *m, Str input, int cursor,
+                   int asking)
+{
+    int body = 0;
+
+    if (!vw)
+        return;
+    lcfr_begin(&vw->f);
+    body = lcview_body_rows(vw);
+    lcv_header(vw, asking);
+    lcv_rule(vw);
+    if (vw->panel == 1)
+        lcv_todos(vw, m, body);
+    else if (vw->panel == 2)
+        lcv_workers(vw, m, body);
+    else if (vw->panel == 3)
+        lcv_help(vw, body);
+    else
+        lcv_transcript(vw, m, body);
+    while (vw->f.nrows < lcview_input_row(vw))
+        lcfr_blank(&vw->f);
+    lcv_input(vw, input, cursor, asking);
+    if (lcv_has_info(vw->f.term_rows))
+        lcv_info(vw);
+    if (lcv_has_hints(vw->f.term_rows))
+        lcv_hints(vw);
+    lcv_footer(vw, m);
+}
+
+/* ==== 测试 ==== */
+
+static int lcv_lines_ok(LcFrame *f, int cols)
+{
+    char snap[131072] = { 0 };
+    int start = 0;
+    int i = 0;
+    int n = 0;
+
+    n = lcfr_snapshot(f, snap, (int)sizeof snap);
+    if (n <= 0)
+        return 0;
+    for (i = 0; i <= n; i++) {
+        if (i == n || snap[i] == '\n') {
+            Str line = { (char[:]){ snap + start, i - start } };
+
+            if (lctx_cols(line) > cols)
+                return 0;
+            start = i + 1;
+        }
+    }
+    (void)cols;
+    return 1;
+}
+
+test "布局：40x12 有标题/输入/提示/脚注" {
+    static LcView vw;
+    static LcModel m;
+    char snap[131072] = { 0 };
+
+    lcview_init(&vw, SS("/tmp/w"), SS("mock"), SS("mock"));
+    lcfr_init(&vw.f, -1, 12, 40, 0);
+    lctm_init(&m);
+    lctm_add(&m, LCTM_USER, 0, SS("写个证明"));
+    lctm_add(&m, LCTM_TOOL, 1, SS("write_file · 写入 agent-proof.txt"));
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("任务控制台")))
+        return err(1, "没有标题");
+    if (!str(snap).contains(SS("写个证明")))
+        return err(2, "没有转录");
+    if (!str(snap).contains(SS("事件 2")))
+        return err(3, "脚注统计不对");
+    if (!str(snap).contains(SS("tab")))
+        return err(4, "没有快捷键提示");
+    if (!lcv_lines_ok(&vw.f, 40))
+        return err(5, "行超宽");
+}
+
+test "窄屏：20 列长文本折行且不超宽" {
+    static LcView vw;
+    static LcModel m;
+    char snap[131072] = { 0 };
+
+    lcview_init(&vw, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&vw.f, -1, 14, 20, 0);
+    lctm_init(&m);
+    lctm_add(&m, LCTM_TOOL, 0,
+             SS("write_file · 这是一段很长很长的中文正文，用来验证窄屏"
+                "折行不会把一行画到屏幕外面去"));
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    if (!lcv_lines_ok(&vw.f, 20))
+        return err(1, "有行超过 20 列");
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("很长")))
+        return err(2, "正文没画出来");
+}
+
+test "矮屏：8 行先丢提示行，保留输入与脚注" {
+    static LcView vw;
+    static LcModel m;
+    char snap[131072] = { 0 };
+
+    lcview_init(&vw, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&vw.f, -1, 8, 30, 0);
+    lctm_init(&m);
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (str(snap).contains(SS("tab 面板")))
+        return err(1, "8 行不该显示快捷键行");
+    if (!str(snap).contains(SS("❯")))
+        return err(2, "输入行丢了");
+    if (!str(snap).contains(SS("还没有任务")))
+        return err(3, "空转录占位丢了");
+    if (!lcv_lines_ok(&vw.f, 30))
+        return err(4, "行超宽");
+}
+
+test "面板：待办 / worker / 帮助" {
+    static LcView vw;
+    static LcModel m;
+    char snap[131072] = { 0 };
+
+    lcview_init(&vw, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&vw.f, -1, 16, 44, 0);
+    lctm_init(&m);
+    m.snap.ntodos = 2;
+    snprintf(m.snap.todos[0].text, LCTM_TODO_TEXT, "读仓库");
+    m.snap.todos[0].status = 2;
+    snprintf(m.snap.todos[1].text, LCTM_TODO_TEXT, "写测试");
+    m.snap.todos[1].status = 1;
+    m.snap.nworkers = 1;
+    m.snap.workers[0].id = 3;
+    snprintf(m.snap.workers[0].text, LCTM_WORKER_TEXT, "跑测试");
+    vw.panel = 1;
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("[x] 读仓库")))
+        return err(1, "待办面板不对");
+    vw.panel = 2;
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("#3 运行")))
+        return err(2, "worker 面板不对");
+    vw.panel = 3;
+    lcview_render(&vw, &m, SS(""), 0, 0);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("ctrl-l")) || !str(snap).contains(SS("确认")))
+        return err(3, "帮助面板不对");
+}
+
+test "输入行：回答态提示、长输入以光标开窗" {
+    static LcView vw;
+    static LcModel m;
+    char snap[131072] = { 0 };
+
+    lcview_init(&vw, SS("w"), SS("p"), SS("m"));
+    lcfr_init(&vw.f, -1, 12, 24, 0);
+    lctm_init(&m);
+    lcview_render(&vw, &m, SS(""), 0, 1);
+    lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+    if (!str(snap).contains(SS("回答后回车发送")))
+        return err(1, "回答态 placeholder 不对");
+    {
+        char long_in[128] = { 0 };
+        int cursor = 0;
+
+        for (cursor = 0; cursor < 100; cursor++)
+            long_in[cursor] = (char)('a' + cursor % 26);
+        cursor = 100;
+        lcview_render(&vw, &m, str(long_in), cursor, 0);
+        lcfr_snapshot(&vw.f, snap, (int)sizeof snap);
+        if (!lcv_lines_ok(&vw.f, 24))
+            return err(2, "长输入超宽");
+        if (!str(snap).contains(SS("uv")))
+            return err(3, "窗口没跟着光标走");
+    }
+}

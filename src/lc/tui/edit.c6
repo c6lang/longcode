@@ -1,0 +1,833 @@
+/* lc/tui/edit —— 单行输入编辑器：按 UTF-8 字符编辑、按显示列定位。
+ *
+ * 参考 uya-agent 的 `term/tui/keys.uya` 输入编辑器，用 C6 重写：
+ *   - 光标是字节偏移，但永远落在字符边界（左右按 lctx_rune 走）；
+ *   - 退格 / delete / ctrl-w 都删整个字符，不会删出半个汉字；
+ *   - 显示列由 lc.tui.text 的 lctx_width 算（中文、emoji 占两列）；
+ *   - `lced_view` 只给窗口不复制：可见段是 buf 的一段视图；
+ *   - 历史 32 条：翻之前先存草稿，翻回草稿原样恢复；
+ *   - 缓冲区满时插入返回 0，绝不写半截。
+ *
+ * 不变量：
+ *   - 0 <= cur <= len <= LCED_MAX，且 cur 落在字符边界；
+ *   - 历史只记非空行、不记重复行，最近一条在 hist[nh - 1]；
+ *   - enabled 只拦「输入」：关掉时 insert / insert_str 返回 0；其余
+ *     （退格、翻历史、取值）是显式编程接口，不受影响。
+ */
+module lc.tui.edit;
+
+#include <string.h>
+
+import std.core.types;
+import std.text.str;
+import lc.tui.text;
+
+#define LCED_MAX 8192          /* 编辑缓冲字节数 */
+#define LCED_HIST 32
+#define LCED_HIST_LEN 512
+
+struct LcEdit {
+    char buf[LCED_MAX];
+    int len;                   /* 字节长度 */
+    int cur;                   /* 光标字节偏移（总在字符边界） */
+    char hist[LCED_HIST][LCED_HIST_LEN];
+    int hlen[LCED_HIST];
+    int nh;
+    int hpos;                  /* -1 = 没在翻历史 */
+    char draft[LCED_MAX];      /* 翻历史前的草稿 */
+    int dlen;
+    int enabled;
+};
+
+/* ==== 内部：字符边界与行内搬动 ==== */
+
+/* 词边界只认空白：多字节字符的每个字节都 >= 0x80，不会被误判 */
+static int lced_space(int c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/* 光标前一个字符的起点：跳过续字节，永不落到字符中间 */
+static int lced_prev(const char *s, int at)
+{
+    int i = at;
+
+    if (i <= 0)
+        return 0;
+    i--;
+    while (i > 0 && ((int)(u8)s[i] & 0xC0) == 0x80)
+        i--;
+    return i;
+}
+
+/* 光标后一个字符的终点；坏字节也至少前进一个字节，不会卡住 */
+static int lced_next(const char *s, int len, int at)
+{
+    LcRune r = { 0 };
+
+    if (at < 0)
+        return 0;
+    if (at >= len)
+        return len;
+    r = lctx_rune(s + at, len - at);
+    return at + (r.len > 0 ? r.len : 1);
+}
+
+/* 不切开字符的最长前缀（<= cap 字节） */
+static int lced_fit(const char *p, int n, int cap)
+{
+    int i = 0;
+
+    while (i < n) {
+        LcRune r = lctx_rune(p + i, n - i);
+        int k = r.len > 0 ? r.len : 1;
+
+        if (i + k > cap)
+            break;
+        i += k;
+    }
+    return i;
+}
+
+/* buf[0, upto) 的显示列数 */
+static int lced_cols(const LcEdit *e, int upto)
+{
+    int i = 0;
+    int cols = 0;
+
+    if (upto > e->len)
+        upto = e->len;
+    while (i < upto) {
+        LcRune r = lctx_rune(e->buf + i, upto - i);
+
+        if (r.len <= 0)
+            break;
+        cols += lctx_width(r.cp);
+        i += r.len;
+    }
+    return cols;
+}
+
+/* 整行换成 p 的 n 字节，光标落尾（翻历史 / 回草稿用） */
+static void lced_setline(LcEdit *e, const char *p, int n)
+{
+    if (n < 0)
+        n = 0;
+    if (n > LCED_MAX)
+        n = LCED_MAX;
+    if (n > 0 && p != 0)
+        memcpy(e->buf, p, (size_t)n);
+    e->len = n;
+    e->cur = n;
+    if (n < LCED_MAX)
+        e->buf[n] = 0;
+}
+
+/* 在光标处插入 n 字节；调用方保证装得下、p 不指向 buf 本身 */
+static void lced_ins(LcEdit *e, const char *p, int n)
+{
+    int tail = 0;
+
+    if (e->cur < 0)
+        e->cur = 0;
+    if (e->cur > e->len)
+        e->cur = e->len;
+    tail = e->len - e->cur;
+    if (tail > 0)
+        memmove(e->buf + e->cur + n, e->buf + e->cur, (size_t)tail);
+    if (n > 0)
+        memcpy(e->buf + e->cur, p, (size_t)n);
+    e->len += n;
+    e->cur += n;
+    if (e->len < LCED_MAX)
+        e->buf[e->len] = 0;
+}
+
+/* 剪掉 [from, to)，光标落到 from */
+static void lced_cut(LcEdit *e, int from, int to)
+{
+    int tail = 0;
+
+    if (from < 0)
+        from = 0;
+    if (to > e->len)
+        to = e->len;
+    if (from >= to)
+        return;
+    tail = e->len - to;
+    if (tail > 0)
+        memmove(e->buf + from, e->buf + to, (size_t)tail);
+    e->len -= to - from;
+    e->cur = from;
+    if (e->len < LCED_MAX)
+        e->buf[e->len] = 0;
+}
+
+/* 离开历史模式：草稿作废，接下去的编辑都落在当前行上 */
+static void lced_unhist(LcEdit *e)
+{
+    e->hpos = -1;
+    e->dlen = 0;
+}
+
+/* 压一行进历史：空行 / 与最近一条相同都不压；满了把最老的挤掉 */
+static void lced_push(LcEdit *e, const char *p, int n)
+{
+    int idx = 0;
+
+    if (n <= 0)
+        return;
+    n = lced_fit(p, n, LCED_HIST_LEN - 1);
+    if (n <= 0)
+        return;
+    if (e->nh > 0) {
+        int last = e->nh - 1;
+
+        if (e->hlen[last] == n
+            && memcmp(e->hist[last], p, (size_t)n) == 0) {
+            lced_unhist(e);
+            return;
+        }
+    }
+    if (e->nh < LCED_HIST) {
+        idx = e->nh;
+        e->nh++;
+    } else {
+        memmove(e->hist[0], e->hist[1],
+                sizeof e->hist[0] * (LCED_HIST - 1));
+        memmove(e->hlen, e->hlen + 1,
+                sizeof e->hlen[0] * (LCED_HIST - 1));
+        idx = LCED_HIST - 1;
+    }
+    memcpy(e->hist[idx], p, (size_t)n);
+    e->hist[idx][n] = 0;
+    e->hlen[idx] = n;
+    lced_unhist(e);
+}
+
+/* ==== 生命周期与光标 ==== */
+
+void lced_init(LcEdit *e)
+{
+    if (!e)
+        return;
+    memset(e, 0, sizeof *e);
+    e->hpos = -1;
+    e->enabled = 1;
+}
+
+/* 清空当前行（历史保留），回到草稿态 */
+void lced_clear(LcEdit *e)
+{
+    if (!e)
+        return;
+    e->len = 0;
+    e->cur = 0;
+    e->buf[0] = 0;
+    lced_unhist(e);
+}
+
+void lced_set_enabled(LcEdit *e, int on)
+{
+    if (!e)
+        return;
+    e->enabled = on ? 1 : 0;
+}
+
+int lced_enabled(LcEdit *e)
+{
+    return e != 0 && e->enabled;
+}
+
+void lced_left(LcEdit *e)
+{
+    if (!e || e->cur <= 0)
+        return;
+    e->cur = lced_prev(e->buf, e->cur);
+}
+
+void lced_right(LcEdit *e)
+{
+    if (!e || e->cur >= e->len)
+        return;
+    e->cur = lced_next(e->buf, e->len, e->cur);
+}
+
+void lced_home(LcEdit *e)
+{
+    if (!e)
+        return;
+    e->cur = 0;
+}
+
+void lced_end(LcEdit *e)
+{
+    if (!e)
+        return;
+    e->cur = e->len;
+}
+
+/* ==== 编辑 ==== */
+
+int lced_insert(LcEdit *e, int cp)
+{
+    char tmp[4] = { 0 };
+    int n = 0;
+
+    if (!e || !e->enabled)
+        return 0;
+    n = lctx_encode(cp, tmp, (int)sizeof tmp);
+    if (n <= 0)
+        return 0;
+    if (e->len + n > LCED_MAX)
+        return 0;
+    lced_unhist(e);
+    lced_ins(e, tmp, n);
+    return 1;
+}
+
+int lced_insert_str(LcEdit *e, Str s)
+{
+    int room = 0;
+    int n = 0;
+
+    if (!e || !e->enabled || s.s.len <= 0)
+        return 0;
+    room = LCED_MAX - e->len;
+    if (room <= 0)
+        return 0;
+    n = lced_fit(s.s.data, s.s.len, room);
+    if (n <= 0)
+        return 0;
+    lced_unhist(e);
+    lced_ins(e, s.s.data, n);
+    return n;
+}
+
+int lced_backspace(LcEdit *e)
+{
+    int p = 0;
+
+    if (!e || e->cur <= 0)
+        return 0;
+    p = lced_prev(e->buf, e->cur);
+    lced_unhist(e);
+    lced_cut(e, p, e->cur);
+    return 1;
+}
+
+int lced_delete(LcEdit *e)
+{
+    int q = 0;
+
+    if (!e || e->cur >= e->len)
+        return 0;
+    q = lced_next(e->buf, e->len, e->cur);
+    lced_unhist(e);
+    lced_cut(e, e->cur, q);
+    return 1;
+}
+
+int lced_word_erase(LcEdit *e)
+{
+    int p = 0;
+
+    if (!e || e->cur <= 0)
+        return 0;
+    p = e->cur;
+    while (p > 0 && lced_space((int)(u8)e->buf[p - 1]))
+        p--;
+    while (p > 0 && !lced_space((int)(u8)e->buf[p - 1]))
+        p--;
+    if (p >= e->cur)
+        return 0;
+    lced_unhist(e);
+    lced_cut(e, p, e->cur);
+    return 1;
+}
+
+int lced_kill_end(LcEdit *e)
+{
+    if (!e || e->cur >= e->len)
+        return 0;
+    lced_unhist(e);
+    lced_cut(e, e->cur, e->len);
+    return 1;
+}
+
+int lced_clear_line(LcEdit *e)
+{
+    int had = 0;
+
+    if (!e)
+        return 0;
+    had = e->len > 0 || e->cur > 0;
+    e->len = 0;
+    e->cur = 0;
+    e->buf[0] = 0;
+    lced_unhist(e);
+    return had;
+}
+
+/* ==== 历史与取值 ==== */
+
+int lced_hist_prev(LcEdit *e)
+{
+    if (!e || e->nh <= 0)
+        return 0;
+    if (e->hpos < 0) {
+        /* 第一次翻：先把正在编辑的草稿存起来 */
+        e->dlen = e->len;
+        if (e->dlen > 0)
+            memcpy(e->draft, e->buf, (size_t)e->dlen);
+        e->hpos = e->nh - 1;
+        lced_setline(e, e->hist[e->hpos], e->hlen[e->hpos]);
+        return 1;
+    }
+    if (e->hpos >= e->nh)
+        e->hpos = e->nh - 1;
+    if (e->hpos == 0)
+        return 0;              /* 最老一条：停住 */
+    e->hpos--;
+    lced_setline(e, e->hist[e->hpos], e->hlen[e->hpos]);
+    return 1;
+}
+
+int lced_hist_next(LcEdit *e)
+{
+    if (!e || e->hpos < 0)
+        return 0;
+    if (e->hpos + 1 >= e->nh) {
+        /* 翻回草稿：hpos 复位，草稿留着也没用了 */
+        lced_setline(e, e->draft, e->dlen);
+        lced_unhist(e);
+        return 1;
+    }
+    e->hpos++;
+    lced_setline(e, e->hist[e->hpos], e->hlen[e->hpos]);
+    return 1;
+}
+
+int lced_take(LcEdit *e, char *out, int cap)
+{
+    int n = 0;
+
+    if (!e || !out || cap <= 0)
+        return 0;
+    if (e->len <= 0) {
+        e->cur = 0;
+        return 0;
+    }
+    n = e->len;
+    if (n > cap - 1)
+        n = lced_fit(e->buf, e->len, cap - 1);
+    if (n > 0)
+        memcpy(out, e->buf, (size_t)n);
+    out[n] = 0;
+    lced_push(e, e->buf, e->len);
+    lced_clear_line(e);
+    return n;
+}
+
+/* ==== 定位与可见窗口 ==== */
+
+int lced_cursor_col(LcEdit *e)
+{
+    if (!e)
+        return 0;
+    return lced_cols(e, e->cur);
+}
+
+int lced_view(LcEdit *e, int width, Str *vis, int *cur_col)
+{
+    int full = 0;
+    int start = 0;
+    int end = 0;
+    int cols = 0;
+    int ccol = 0;
+
+    if (cur_col)
+        *cur_col = 0;
+    if (!e || !vis)
+        return 0;
+    if (width <= 0) {
+        vis->s = (char[:]){ e->buf + e->cur, 0 };
+        return 0;
+    }
+    full = lced_cols(e, e->len);
+    if (full <= width) {
+        vis->s = (char[:]){ e->buf, e->len };
+        if (cur_col)
+            *cur_col = lced_cols(e, e->cur);
+        return e->len;
+    }
+    /* 整行放不下：从光标向左扩，右端贴住光标 */
+    start = e->cur;
+    while (start > 0) {
+        int p = lced_prev(e->buf, start);
+        LcRune r = lctx_rune(e->buf + p, start - p);
+        int w = lctx_width(r.cp);
+
+        if (cols + w > width)
+            break;
+        start = p;
+        cols += w;
+    }
+    ccol = cols;
+    /* 左边到头还有余量：向右铺满，别浪费窗口 */
+    end = e->cur;
+    while (end < e->len) {
+        int q = lced_next(e->buf, e->len, end);
+        LcRune r = lctx_rune(e->buf + end, q - end);
+        int w = lctx_width(r.cp);
+
+        if (cols + w > width)
+            break;
+        cols += w;
+        end = q;
+    }
+    vis->s = (char[:]){ e->buf + start, end - start };
+    if (cur_col)
+        *cur_col = ccol;
+    return end - start;
+}
+
+/* ==== 测试 ==== */
+
+/* 测试用：当前行是否恰好等于 want */
+static int lced_same(LcEdit *e, char *want)
+{
+    Str have = { (char[:]){ e->buf, e->len } };
+
+    return have.eq(str(want));
+}
+
+test "插入 ASCII 与中文：字节长度、显示列" {
+    LcEdit e = { 0 };
+    int col = 0;
+
+    lced_init(&e);
+    if (!lced_insert(&e, 'a'))
+        return err(1, "插入 ASCII 失败");
+    if (!lced_insert(&e, 0x4E2D))
+        return err(2, "插入中文失败");
+    if (e.len != 4)
+        return err(3, f"len 应当 4，实际 {e.len}");
+    col = lced_cursor_col(&e);
+    if (col != 3)
+        return err(4, f"光标列应当 3，实际 {col}");
+    if (memcmp(e.buf, "a\xE4\xB8\xAD", 4) != 0)
+        return err(5, "缓冲内容不是 a 加中");
+}
+
+test "左移落在字符边界：退格删掉整个中文" {
+    LcEdit e = { 0 };
+
+    lced_init(&e);
+    if (!lced_insert(&e, 0x4E2D))
+        return err(1, "插入中文失败");
+    if (!lced_insert(&e, 'a'))
+        return err(2, "插入 a 失败");
+    lced_left(&e);
+    if (e.cur != 3)
+        return err(3, f"左移应当落在 3，实际 {e.cur}");
+    if (!lced_backspace(&e))
+        return err(4, "退格应当成功");
+    if (e.len != 1 || e.cur != 0)
+        return err(5, f"应当只剩 1 字节，实际 {e.len}");
+    if (e.buf[0] != 'a')
+        return err(6, "剩下的应当是 a");
+    if (lced_backspace(&e) != 0)
+        return err(7, "行首退格应当返回 0");
+    /* 反过来排：左移越过中文，退格只删前面那个 ASCII，不切汉字 */
+    lced_clear(&e);
+    lced_insert(&e, 'a');
+    lced_insert(&e, 0x4E2D);
+    lced_left(&e);
+    if (e.cur != 1)
+        return err(8, f"左移应当落在 1，实际 {e.cur}");
+    if (!lced_backspace(&e))
+        return err(9, "退格应当成功");
+    if (!lced_same(&e, "中"))
+        return err(10, "退格之后应当只剩中文");
+}
+
+test "中间插入与删除：home/right 定位" {
+    LcEdit e = { 0 };
+
+    lced_init(&e);
+    lced_insert_str(&e, str("abc"));
+    lced_home(&e);
+    if (e.cur != 0)
+        return err(1, "home 没到行首");
+    lced_right(&e);
+    if (e.cur != 1)
+        return err(2, "right 没前进一个字符");
+    if (!lced_insert(&e, 'X'))
+        return err(3, "中间插入失败");
+    if (e.len != 4 || e.cur != 2)
+        return err(4, "插入后长度/光标不对");
+    if (memcmp(e.buf, "aXbc", 4) != 0)
+        return err(5, "插入后内容不对");
+    if (!lced_delete(&e))
+        return err(6, "delete 没删掉字符");
+    if (e.len != 3 || e.cur != 2)
+        return err(7, "删除后长度/光标不对");
+    if (memcmp(e.buf, "aXc", 3) != 0)
+        return err(8, "删除后内容不对");
+    lced_end(&e);
+    if (e.cur != 3)
+        return err(9, "end 没到行尾");
+}
+
+test "粘贴：按字符插入，光标列按显示宽算" {
+    LcEdit e = { 0 };
+    int n = 0;
+    int col = 0;
+
+    lced_init(&e);
+    n = lced_insert_str(&e, str("abc中"));
+    if (n != 6)
+        return err(1, f"插入字节数应当 6，实际 {n}");
+    if (e.len != 6 || e.cur != 6)
+        return err(2, "粘贴后长度/光标不对");
+    col = lced_cursor_col(&e);
+    if (col != 5)
+        return err(3, f"光标列应当 5，实际 {col}");
+}
+
+test "历史：上翻最近、下翻回草稿" {
+    LcEdit e = { 0 };
+    char out[64] = { 0 };
+
+    lced_init(&e);
+    lced_insert_str(&e, str("one"));
+    if (lced_take(&e, out, sizeof out) != 3)
+        return err(1, "第一次 take 字节数不对");
+    if (!str(out).eq(str("one")))
+        return err(2, "第一次 take 内容不对");
+    if (e.len != 0 || e.cur != 0)
+        return err(3, "take 之后行没清空");
+    lced_insert_str(&e, str("two"));
+    lced_take(&e, out, sizeof out);
+    if (!str(out).eq(str("two")))
+        return err(4, "第二次 take 内容不对");
+    if (!lced_hist_prev(&e))
+        return err(5, "第一次上翻应当有变化");
+    if (!lced_same(&e, "two"))
+        return err(6, "上翻应当先看到 two");
+    if (!lced_hist_prev(&e) || !lced_same(&e, "one"))
+        return err(7, "再上翻应当看到 one");
+    if (lced_hist_prev(&e) != 0)
+        return err(8, "最老一条应当停住");
+    if (!lced_hist_next(&e) || !lced_same(&e, "two"))
+        return err(9, "下翻应当回到 two");
+    if (!lced_hist_next(&e))
+        return err(10, "再下翻应当回草稿");
+    if (e.len != 0 || e.hpos != -1)
+        return err(11, "草稿应当为空且退出历史模式");
+    if (lced_hist_next(&e) != 0)
+        return err(12, "已经在草稿，再下翻应当返回 0");
+}
+
+test "翻历史不破坏草稿，编辑即退出历史模式" {
+    LcEdit e = { 0 };
+    char out[64] = { 0 };
+
+    lced_init(&e);
+    lced_insert_str(&e, str("one"));
+    lced_take(&e, out, sizeof out);
+    lced_insert_str(&e, str("dra"));
+    if (!lced_hist_prev(&e) || !lced_same(&e, "one"))
+        return err(1, "上翻没有取到历史");
+    if (!lced_hist_next(&e) || !lced_same(&e, "dra"))
+        return err(2, "下翻之后草稿没恢复");
+    if (e.hpos != -1)
+        return err(3, "回到草稿后 hpos 应当 -1");
+    if (!lced_hist_prev(&e))
+        return err(4, "再上翻应当有变化");
+    if (!lced_insert(&e, 'x'))
+        return err(5, "翻历史期间插入失败");
+    if (e.hpos != -1)
+        return err(6, "翻历史期间编辑应当退出历史模式");
+    if (lced_hist_next(&e) != 0)
+        return err(7, "退出历史模式后下翻应当返回 0");
+}
+
+test "历史：重复不压、空行不压、32 条封顶" {
+    LcEdit e = { 0 };
+    char out[64] = { 0 };
+
+    lced_init(&e);
+    if (lced_take(&e, out, sizeof out) != 0)
+        return err(1, "空行 take 应当返回 0");
+    if (e.nh != 0)
+        return err(2, "空行不该进历史");
+    lced_insert_str(&e, str("dup"));
+    lced_take(&e, out, sizeof out);
+    lced_insert_str(&e, str("dup"));
+    lced_take(&e, out, sizeof out);
+    if (e.nh != 1)
+        return err(3, f"重复行不该再压，nh={e.nh}");
+    foreach (int k = 0:40) {
+        lced_insert(&e, 'a' + (k % 26));
+        lced_take(&e, out, sizeof out);
+    }
+    if (e.nh != LCED_HIST)
+        return err(4, f"历史应当封顶 32 条，实际 {e.nh}");
+    if (e.hist[0][0] != 'a' + (8 % 26))
+        return err(5, "最老一条应当已经换掉");
+    if (e.hist[e.nh - 1][0] != 'a' + (39 % 26))
+        return err(6, "最新一条应当留在尾部");
+    foreach (int k = 0:e.nh) {
+        if (e.hlen[k] != 1)
+            return err(7, "历史条目长度不对");
+        if (e.hist[k][0] == 0)
+            return err(8, "历史条目内容空");
+    }
+}
+
+test "ctrl-w 删到上一个词首" {
+    LcEdit e = { 0 };
+
+    lced_init(&e);
+    lced_insert_str(&e, str("foo bar"));
+    if (!lced_word_erase(&e))
+        return err(1, "ctrl-w 应当有变化");
+    if (!lced_same(&e, "foo "))
+        return err(2, "删完应当剩 foo 加空格");
+    if (!lced_word_erase(&e))
+        return err(3, "再删一个词应当有变化");
+    if (e.len != 0)
+        return err(4, f"再删应当清空，实际 {e.len}");
+    if (lced_word_erase(&e) != 0)
+        return err(5, "空行 ctrl-w 应当返回 0");
+}
+
+test "ctrl-k 删到行尾、ctrl-u 清整行" {
+    LcEdit e = { 0 };
+
+    lced_init(&e);
+    lced_insert_str(&e, str("hello"));
+    lced_home(&e);
+    lced_right(&e);
+    lced_right(&e);
+    if (!lced_kill_end(&e))
+        return err(1, "ctrl-k 应当有变化");
+    if (!lced_same(&e, "he"))
+        return err(2, "ctrl-k 之后应当剩 he");
+    if (lced_kill_end(&e) != 0)
+        return err(3, "光标在行尾 ctrl-k 应当返回 0");
+    lced_insert_str(&e, str("llo"));
+    if (!lced_clear_line(&e))
+        return err(4, "ctrl-u 应当有变化");
+    if (e.len != 0 || e.cur != 0)
+        return err(5, "ctrl-u 之后应当空行");
+    if (lced_clear_line(&e) != 0)
+        return err(6, "空行 ctrl-u 应当返回 0");
+}
+
+test "窗口：贴住光标、不切半个中文" {
+    LcEdit e = { 0 };
+    Str vis = { 0 };
+    int ccol = 0;
+    int n = 0;
+
+    lced_init(&e);
+    lced_insert_str(&e, str("abcdefghij"));
+    n = lced_view(&e, 5, &vis, &ccol);
+    if (n != 5 || vis.s.len != 5)
+        return err(1, f"5 列窗口应当 5 字节，实际 {n}");
+    if (!vis.eq(str("fghij")))
+        return err(2, "窗口应当是最后 5 个字");
+    if (lctx_cols(vis) != 5 || ccol != 5)
+        return err(3, "可见列 / 光标列不对");
+    if (vis.s.data != e.buf + 5)
+        return err(4, "视图应当指向 buf，不复制");
+    n = lced_view(&e, 80, &vis, &ccol);
+    if (n != 10 || ccol != 10)
+        return err(5, "整行放得下时应当全显示");
+    lced_clear(&e);
+    lced_insert_str(&e, str("中中中中"));
+    n = lced_view(&e, 4, &vis, &ccol);
+    if (n != 6 || vis.s.len != 6)
+        return err(6, f"4 列只放得下两个字，实际 {n} 字节");
+    if (ccol != 4 || lctx_cols(vis) != 4)
+        return err(7, "中文窗口的列数不对");
+    n = lced_view(&e, 1, &vis, &ccol);
+    if (n != 0 || ccol != 0 || vis.s.len != 0)
+        return err(8, "1 列放不下双宽字，窗口应当为空");
+    lced_clear(&e);
+    lced_insert_str(&e, str("abcdefghij"));
+    lced_home(&e);
+    foreach (int _ = 0:7) {
+        lced_right(&e);
+    }
+    n = lced_view(&e, 4, &vis, &ccol);
+    if (!vis.eq(str("defg")) || ccol != 4)
+        return err(9, "中间光标的窗口应当是 defg");
+    if (n != 4)
+        return err(10, "中间窗口应当 4 字节");
+}
+
+test "缓冲区上限：满了插入返回 0、不再增长" {
+    LcEdit e = { 0 };
+    int want = LCED_MAX;
+    int n = 0;
+
+    lced_init(&e);
+    while (lced_insert(&e, 'a'))
+        n++;
+    if (n != want)
+        return err(1, f"应当插满 {want} 字节，实际 {n}");
+    if (e.len != LCED_MAX || e.cur != LCED_MAX)
+        return err(2, "插满后 len / cur 不对");
+    if (lced_insert(&e, 'b') != 0)
+        return err(3, "满了之后插入应当返回 0");
+    if (lced_insert(&e, 0x4E2D) != 0)
+        return err(4, "满了之后中文也插不进去");
+    if (lced_insert_str(&e, str("zz")) != 0)
+        return err(5, "满了之后粘贴应当返回 0");
+    if (e.len != LCED_MAX)
+        return err(6, "返回 0 之后 len 不该增长");
+}
+
+test "enabled 只拦输入：关掉时插入 0 字节" {
+    LcEdit e = { 0 };
+
+    lced_init(&e);
+    if (!lced_enabled(&e))
+        return err(1, "初始化后应当是可用的");
+    lced_set_enabled(&e, 0);
+    if (lced_enabled(&e))
+        return err(2, "关掉之后 lced_enabled 应当为 0");
+    if (lced_insert(&e, 'a') != 0)
+        return err(3, "关掉之后插入应当返回 0");
+    if (lced_insert_str(&e, str("中")) != 0)
+        return err(4, "关掉之后粘贴应当返回 0");
+    if (e.len != 0)
+        return err(5, "关掉之后不该写进缓冲");
+    lced_set_enabled(&e, 1);
+    if (!lced_insert(&e, 'a'))
+        return err(6, "打开之后应当能插入");
+    if (e.len != 1)
+        return err(7, "打开之后应当写进缓冲");
+}
+
+test "take：cap 只拷整字符，历史存整行" {
+    LcEdit e = { 0 };
+    char out[16] = { 0 };
+    int n = 0;
+
+    lced_init(&e);
+    lced_insert_str(&e, str("中中"));
+    n = lced_take(&e, out, 4);         /* 只放得下 3 字节：一个中 */
+    if (n != 3)
+        return err(1, f"cap 4 应当只拷 3 字节，实际 {n}");
+    if (!str(out).eq(str("中")))
+        return err(2, "不该拷出半个汉字");
+    if (e.len != 0 || e.cur != 0)
+        return err(3, "take 之后行应当清空");
+    if (e.nh != 1 || e.hlen[0] != 6)
+        return err(4, "历史应当存整行 6 字节");
+}

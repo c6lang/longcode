@@ -3,6 +3,12 @@
  * 一轮：问模型要一个工具调用 → 调工具 → 把结果写进会话日志 → 按工具
  * 类型更新证据闸门 → 直到 done 或步数用尽。v0 的模型是 mock，但循环、
  * 工具协议、证据闸门和日志都是真的。
+ *
+ * TUI 形态下 agent 跑在 fork 出来的子进程里，父进程用两根管道控制它：
+ *   - `ctl_fd`（可选）：父进程写 'y' 确认计划、'q' 取消；每步开头非阻塞
+ *     读一次，确认闸门上阻塞等（最多 100ms 一轮）；
+ *   - stdin：父进程写回答（子进程已把它 dup2 成管道），`lcag_ask` 一行行读。
+ * 每次状态变化都 `lcsess_state` 原子写 state.json，父进程靠它显示进度。
  */
 module lc.agent;
 
@@ -15,6 +21,7 @@ module lc.agent;
 
 import std.core.types;
 import std.text.str;
+import std.os.poll;
 import lc.cfg;
 import lc.tool;
 import lc.tools.fs;
@@ -31,6 +38,7 @@ enum Error {
     LCAGENT_EINIT = 2,      /* 循环参数缺失 */
     LCAGENT_ECONFIRM = 3,   /* 未确认，拒绝执行/写入 */
     LCAGENT_EASK = 4,       /* 非交互模式需要用户回答 */
+    LCAGENT_EQUIT = 5,      /* 用户从控制管道取消 */
 };
 
 struct LcAgent {
@@ -44,6 +52,8 @@ struct LcAgent {
     int max_steps;
     int confirmed;      /* 1 = 用户已确认计划 */
     int interactive;    /* 1 = 可以读 stdin 回答 ask_user */
+    int ctl_fd;         /* 控制管道读端；0 = 没有（独立/测试形态） */
+    int quit;           /* 控制管道收到 'q' */
 };
 
 static int lcag_is_write(Str name)
@@ -69,6 +79,56 @@ static int lcag_needs_confirm(Str name)
         || name.eq(SS("worker_stop"));
 }
 
+/* 状态快照失败不是致命错误：父进程下一轮还会读到旧的（或没有）快照。 */
+static void lcag_snapshot(LcAgent *ag)
+{
+    if (!ag || !ag->sess || !ag->st || ag->sess->state_path[0] == 0)
+        return;
+    lcsess_state(ag->sess, ag->st, ag->v, ag->mon) catch e {
+        (void)e;
+        return;
+    };
+}
+
+/* 非阻塞读控制管道：'y' 确认，'q' 取消；0 = 没配控制管道。
+ * 对端关掉（read 返回 0）按取消处理，避免 poll 空转。 */
+static int lcag_poll_ctl(LcAgent *ag)
+{
+    char buf[16] = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!ag || ag->ctl_fd <= 0)
+        return ag != 0 && ag->quit;
+    while (!ag->quit && wait_readable(ag->ctl_fd, 0) == 1) {
+        n = (int)read(ag->ctl_fd, buf, sizeof buf);
+        if (n <= 0) {
+            ag->ctl_fd = -1;
+            ag->quit = 1;
+            break;
+        }
+        for (i = 0; i < n; i++) {
+            if (buf[i] == 'y' || buf[i] == 'Y')
+                ag->confirmed = 1;
+            else if (buf[i] == 'q' || buf[i] == 'Q')
+                ag->quit = 1;
+        }
+    }
+    return ag->quit;
+}
+
+/* 确认闸门上等父进程按 y：100ms 一轮，退出/取消都返回 0。 */
+static int lcag_wait_confirm(LcAgent *ag)
+{
+    while (ag && !ag->confirmed && !ag->quit) {
+        if (ag->ctl_fd <= 0)
+            return 0;
+        (void)wait_readable(ag->ctl_fd, 100);
+        (void)lcag_poll_ctl(ag);
+    }
+    return ag != 0 && ag->confirmed && !ag->quit;
+}
+
 static void lcag_log(LcAgent *ag, Str kind, Str detail)
 {
     lcsess_event(ag->sess, kind, detail) catch e {
@@ -84,15 +144,26 @@ static int!error lcag_ask(LcAgent *ag, Str q)
 
     if (ag == 0 || ag->st == 0)
         return err(LCAGENT_EASK, "agent 状态为空");
-    printf("\n%.*s\n> ", q.s.len, q.s.data);
-    fflush(stdout);
-    if (fgets(line, sizeof line, stdin) == 0)
+    try lcst_set_question(ag->st, q);
+    lcag_log(ag, SS("ask"), q);
+    lcag_snapshot(ag);
+    /* 控制台形态（ctl_fd > 0）由父进程画问题；独立运行才自己打提示。 */
+    if (ag->ctl_fd <= 0) {
+        printf("\n%.*s\n> ", q.s.len, q.s.data);
+        fflush(stdout);
+    }
+    if (fgets(line, sizeof line, stdin) == 0) {
+        lcst_clear_question(ag->st);
+        lcag_snapshot(ag);
         return err(LCAGENT_EASK, "没有读到用户回答");
+    }
     n = (int)strlen(line);
     while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
         line[--n] = 0;
     try lcst_set_answer(ag->st, str(line));
+    lcst_clear_question(ag->st);
     lcag_log(ag, SS("answer"), str(line));
+    lcag_snapshot(ag);
     return 0;
 }
 
@@ -103,11 +174,17 @@ int!error lcagent_run(LcAgent *ag)
     if (ag == 0 || ag->reg == 0 || ag->st == 0 || ag->v == 0
         || ag->llm == 0 || ag->a == 0)
         return err(LCAGENT_EINIT, "agent 初始化不完整");
+    lcag_snapshot(ag);
     for (step = 0; step < ag->max_steps; step++) {
         LcToolCall call = { 0 };
         LcToolResult r = { 0 };
 
+        if (lcag_poll_ctl(ag) || ag->quit) {
+            lcag_snapshot(ag);
+            return err(LCAGENT_EQUIT, "用户取消");
+        }
         lcllm_next(ag->llm, ag->st, ag->a, &call) catch e {
+            lcag_snapshot(ag);
             if (e.id == LLLM_EDONE)
                 return 0;
             return err(e.id, e.msg);
@@ -115,18 +192,30 @@ int!error lcagent_run(LcAgent *ag)
         if (!ag->confirmed && lcag_needs_confirm(call.name)) {
             lcag_log(ag, SS("blocked"), call.name);
             ag->a->reset();
+            lcag_snapshot(ag);
+            if (ag->interactive && ag->ctl_fd > 0) {
+                if (!lcag_wait_confirm(ag)) {
+                    lcag_snapshot(ag);
+                    return err(LCAGENT_EQUIT, "用户取消");
+                }
+                lcag_log(ag, SS("confirmed"), SS("计划已确认"));
+                lcag_snapshot(ag);
+                continue;
+            }
             return err(LCAGENT_ECONFIRM,
                        "计划待确认：加 --yes 或按 y 后才能写入/执行");
         }
         lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
             lcag_log(ag, SS("tool_error"), e.msg);
             ag->a->reset();
+            lcag_snapshot(ag);
             return err(e.id, e.msg);
         };
         if (call.name.eq(SS("ask_user"))
             && r.evidence.eq(SS("needs_user"))) {
             if (!ag->interactive) {
                 lcag_log(ag, SS("ask"), r.summary);
+                lcag_snapshot(ag);
                 ag->a->reset();
                 return err(LCAGENT_EASK, r.summary);
             }
@@ -136,6 +225,7 @@ int!error lcagent_run(LcAgent *ag)
         }
         if (call.name.eq(SS("done"))) {
             lcag_log(ag, SS("done"), r.summary);
+            lcag_snapshot(ag);
             if (r.ok)
                 return 0;
             ag->a->reset();
@@ -146,8 +236,10 @@ int!error lcagent_run(LcAgent *ag)
         if (r.ok && lcag_is_check(call.name))
             lcv_note(ag->v, call.name, 0);
         lcag_log(ag, call.name, r.summary);
+        lcag_snapshot(ag);
         ag->a->reset();
     }
+    lcag_snapshot(ag);
     return err(LCAGENT_ESTEP, "步数用尽仍未完成");
 }
 
@@ -249,4 +341,92 @@ asked:
     if (chdir(cwd) != 0)
         return err(8, "回不到原目录");
     (void)lines;
+}
+
+test "控制管道：y 解锁确认闸门，q 取消本轮" {
+    LcRegistry reg = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    LcLlm llm = { 0 };
+    LcSession sess = { 0 };
+    LcAgent ag = { 0 };
+    LcConfig c = lcfg_literal();
+    static u8 buf[262144];
+    Arena a = arena_make(buf, sizeof buf);
+    char cwd[512] = { 0 };
+    char dir[128] = { 0 };
+    char path[256] = { 0 };
+    int ctl[2] = { -1, -1 };
+    int ok = 0;
+
+    if (getcwd(cwd, sizeof cwd) == 0)
+        return err(1, "取当前目录失败");
+    snprintf(dir, sizeof dir, "/tmp/lcagent-ctl-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    if (chdir(dir) != 0)
+        return err(2, "进临时工作区失败");
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcllm_init(&llm, &c);
+    try lcsess_open(&sess, SS("."));
+    try lcreg_add_builtin(&reg);
+    try lcfs_add_tools(&reg);
+    try lcex_add_tools(&reg);
+    try lcplan_add_tools(&reg, &st, &v);
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    ag.a = &a;
+    ag.max_steps = 8;
+    ag.interactive = 1;
+    if (pipe(ctl) != 0)
+        return err(3, "pipe");
+    ag.ctl_fd = ctl[0];
+    if (write(ctl[1], "y", 1) != 1)
+        return err(4, "写 y 失败");
+    lcagent_run(&ag) catch e {
+        (void)e;
+        goto out;
+    };
+    if (!lcv_ready(&v))
+        goto out;
+    ok = 1;
+    /* 第二轮：先回一个 q，agent 应当在下一步开头退出。 */
+    lcllm_init(&llm, &c);
+    ag.confirmed = 0;
+    ag.quit = 0;
+    lcv_init(&v);
+    if (write(ctl[1], "q", 1) != 1) {
+        ok = 0;
+        goto out;
+    }
+    lcagent_run(&ag) catch e {
+        ok = e.id == LCAGENT_EQUIT;
+        goto out;
+    };
+    ok = 0;
+out:
+    if (ctl[0] >= 0)
+        close(ctl[0]);
+    if (ctl[1] >= 0)
+        close(ctl[1]);
+    lcsess_close(&sess);
+    snprintf(path, sizeof path, "%s/.longcode/state.json", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode/session.jsonl", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode", dir);
+    (void)rmdir(path);
+    snprintf(path, sizeof path, "%s/agent-proof.txt", dir);
+    (void)remove(path);
+    (void)rmdir(dir);
+    if (chdir(cwd) != 0)
+        return err(5, "回不到原目录");
+    if (!ok)
+        return err(6, "控制管道没有解锁/取消");
 }

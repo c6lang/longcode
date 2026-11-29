@@ -10,7 +10,9 @@
 ## 状态
 
 0.1.0：CLI、配置、30 个工具、mock 与 OpenAI 兼容 HTTP(S) 模型客户端、
-自主回合循环、确认闸门、JSONL 会话日志、C6 async TUI v0 已经落地；
+自主回合循环、确认闸门、JSONL 会话日志已经落地；TUI 是全屏控制台
+（备用屏 + raw 模式 + 行段模型 + 帧 diff，agent 在 fork 出的子进程里跑，
+父进程经 `state.json` 投影进度），窄屏/非 TTY 自动退回行模式。
 headless 垂直切片、HTTP/代理、TLS 1.3 直连与 HTTPS 经代理 CONNECT 均
 端到端跑通。
 
@@ -20,12 +22,14 @@ headless 垂直切片、HTTP/代理、TLS 1.3 直连与 HTTPS 经代理 CONNECT 
 
 ```sh
 make build          # 产物 build/longcode
-make test           # 跑所有 test "..." { } 块
+make test           # 跑所有 test "..." { } 块（按模块逐个跑）
+make test-e2e       # 伪终端里跑真 TUI：按键、画面、state.json
 make link-audit     # 交付判据：单文件、无 NEEDED、无 PT_INTERP
 make run ARGS="--demo"
 make run ARGS="--headless \"写个证明\""          # 只讨论，打印计划后退出 3
 make run ARGS="--headless --yes \"写个证明\""    # 确认后跑完自主回合
-make run                                   # 进 async TUI（r 跑，q 退）
+make run                                   # 进全屏 TUI：y 确认、r 跑、q 退
+make run ARGS="--yes \"写个证明\""              # 直接开工，不等 y
 ```
 
 换机器时：
@@ -74,8 +78,9 @@ AES-128-GCM / ChaCha20-Poly1305，证书链结构校验），配 `proxy` 时先�
 
 ## 设计
 
-见 [docs/design.md](docs/design.md)：状态机、工具协议、异步 TUI、
-验证闸门、监工模式与路线图。
+见 [docs/design.md](docs/design.md)：状态机、工具协议、TUI 分层、
+验证闸门、监工模式与路线图；TUI 细节在
+[docs/tui-design.md](docs/tui-design.md)。
 
 ## 许可
 

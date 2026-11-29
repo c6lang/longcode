@@ -37,6 +37,7 @@ struct LcState {
     Str goal;
     Str plan;
     Str answer;                  /* 最近一次用户回答 */
+    Str question;                /* 正在等用户回答的问题（非空 = 在问） */
     LcTodo todos[LC_STATE_MAX_TODOS];
     int ntodos;
     Arena arena;                 /* 拥有 plan/todo 文本 */
@@ -71,6 +72,21 @@ int!error lcst_set_answer(LcState *s, Str answer)
     return 0;
 }
 
+int!error lcst_set_question(LcState *s, Str question)
+{
+    if (s == 0)
+        return err(LCST_ENOMEM, "状态为空");
+    s->question = try lcst_dup(s, question);
+    return 0;
+}
+
+/* 回答完把问题清掉：不占 Arena，直接指回空视图。 */
+void lcst_clear_question(LcState *s)
+{
+    if (s != 0)
+        s->question = SS("");
+}
+
 int!error lcst_set_plan(LcState *s, Str plan)
 {
     s->plan = try lcst_dup(s, plan);
@@ -83,6 +99,7 @@ void lcst_init(LcState *s)
     s->goal = SS("");
     s->plan = SS("");
     s->answer = SS("");
+    s->question = SS("");
     s->ntodos = 0;
 }
 
