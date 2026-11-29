@@ -18,7 +18,7 @@ import std.core.types;
 import std.core.mem;
 import std.data.json;
 import std.os.fs;
-import std.text.regex;
+import std.analysis.lex;
 import std.text.str;
 import lc.tool;
 import lc.tools.fs;
@@ -115,53 +115,81 @@ static void lcc_record(LccOut *o, Str path, int line, Str kind, Str name)
     lcc_put(o, str(f"{path.s}:{line}: {kind.s} {name.s}"));
 }
 
+static int lcc_is_punct(Token *t, char *s)
+{
+    return t->kind == TK_PUNCT && t->text.eq(str(s));
+}
+
+/* 当前 IDENT 后面是不是「(...) + {」——函数定义而不是声明/调用。 */
+static int lcc_fn_def(Lexer *lx)
+{
+    Lexer save = *lx;
+    Token t = { 0 };
+    int depth = 0;
+
+    if (!lcc_is_punct(&lx_peek(lx, 0), "("))
+        return 0;
+    do {
+        t = lx_next(&save);
+        if (t.kind == TK_EOF)
+            return 0;
+        if (lcc_is_punct(&t, "("))
+            depth++;
+        else if (lcc_is_punct(&t, ")"))
+            depth--;
+    } while (depth > 0);
+    t = lx_next(&save);
+    return lcc_is_punct(&t, "{");
+}
+
+/* 流式词法器扫一遍：注释、字符串里的假符号不会被算进来。 */
 static void lcc_scan(LccOut *o, Str path, Str src, Str filter)
 {
-    Regex re_mod = re_compile(SS("^module[ \t]+([A-Za-z0-9_.]+)"));
-    Regex re_imp = re_compile(SS("^import[ \t]+([A-Za-z0-9_.]+)"));
-    Regex re_ty = re_compile(SS("^(struct|union|enum|interface)[ \t]+"
-                                "([A-Za-z_][A-Za-z0-9_]*)"));
-    Regex re_fn = re_compile(SS("^[A-Za-z_][A-Za-z0-9_ \t\\*]*"
-                                "[ \t\\*]([A-Za-z_][A-Za-z0-9_]*)"
-                                "[ \t]*\\("));
-    Regex re_test = re_compile(SS("^test[ \t]+\"([^\"]*)\""));
-    Lines it = src.lines();
-    Match m = { 0 };
-    int line_no = 0;
+    Lexer lx = lx_open(src.s);
+    Token t = { 0 };
+    int depth = 0;
 
-    while (it.has() && o->count < o->max) {
-        Str line = it.next();
-
-        line_no++;
-        if (re_mod.find(line.s, &m)) {
-            lcc_put(o, str(f"{path.s}:{line_no}: {line.s}"));
+    while (o->count < o->max) {
+        t = lx_next(&lx);
+        if (t.kind == TK_EOF)
+            break;
+        if (lcc_is_punct(&t, "{")) {
+            depth++;
             continue;
         }
-        if (re_imp.find(line.s, &m)) {
-            lcc_put(o, str(f"{path.s}:{line_no}: {line.s}"));
+        if (lcc_is_punct(&t, "}")) {
+            if (depth > 0)
+                depth--;
             continue;
         }
-        if (re_ty.find(line.s, &m)) {
-            Str kind = { m.group(line.s, 1) };
-            Str nm = { m.group(line.s, 2) };
+        if (depth != 0)
+            continue;
+        if (t.kw == KW_MODULE || t.kw == KW_IMPORT) {
+            Str line = line_at(src, t.line);
 
-            if (filter.s.len == 0 || nm.eq(filter))
-                lcc_record(o, path, line_no, kind, nm);
+            lcc_put(o, str(f"{path.s}:{t.line}: {line.s}"));
             continue;
         }
-        if (re_fn.find(line.s, &m)) {
-            Str nm = { m.group(line.s, 1) };
+        if (t.kw == KW_STRUCT || t.kw == KW_UNION || t.kw == KW_ENUM
+            || t.kw == KW_INTERFACE) {
+            Token nx = lx_peek(&lx, 0);
 
-            if (filter.s.len == 0 || nm.eq(filter))
-                lcc_record(o, path, line_no, SS("fn"), nm);
+            if (nx.kind == TK_IDENT
+                && (filter.s.len == 0 || nx.text.eq(filter)))
+                lcc_record(o, path, t.line, t.text, nx.text);
             continue;
         }
-        if (re_test.find(line.s, &m)) {
-            Str nm = { m.group(line.s, 1) };
+        if (t.kw == KW_TEST) {
+            Token nx = lx_peek(&lx, 0);
 
-            if (filter.s.len == 0 || nm.eq(filter))
-                lcc_record(o, path, line_no, SS("test"), nm);
+            if (nx.kind == TK_STR && filter.s.len == 0)
+                lcc_record(o, path, t.line, SS("test"),
+                           tok_str_body(&nx));
+            continue;
         }
+        if (t.kind == TK_IDENT && lcc_fn_def(&lx)
+            && (filter.s.len == 0 || t.text.eq(filter)))
+            lcc_record(o, path, t.line, SS("fn"), t.text);
     }
 }
 
@@ -290,40 +318,20 @@ int!error invoke(LccMapTool *self, Arena *a, Str *args, LcToolResult *out)
 
 /* ---- find_references ---- */
 
-static int lcc_word(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-           || (c >= '0' && c <= '9') || c == '_';
-}
-
 static void lcc_refs_file(LccOut *o, Str path, Str src, Str name)
 {
-    char *p = src.s.data;
-    int line = 1;
+    Lexer lx = lx_open(src.s);
+    Token t = { 0 };
 
-    while (p < src.s.data + src.s.len && o->count < o->max) {
-        char *nl = (char *)memchr(p, '\n', (usize)(src.s.data + src.s.len - p));
-        int llen = nl ? (int)(nl - p) : (int)(src.s.data + src.s.len - p);
-        char save = p[llen];
-        char *q = 0;
-
-        p[llen] = 0;
-        q = p;
-        while ((q = strstr(q, name.s.data)) != 0) {
-            int before = (q == p) ? ' ' : q[-1];
-            int after = q[name.s.len];
-
-            if (!lcc_word((char)before) && !lcc_word((char)after)) {
-                lcc_put(o, str(f"{path.s}:{line}: {p}"));
-                break;
-            }
-            q += name.s.len;
-        }
-        p[llen] = save;
-        if (!nl)
+    while (o->count < o->max) {
+        t = lx_next(&lx);
+        if (t.kind == TK_EOF)
             break;
-        p = nl + 1;
-        line++;
+        if (t.kind == TK_IDENT && t.text.eq(name)) {
+            Str line = line_at(src, t.line);
+
+            lcc_put(o, str(f"{path.s}:{t.line}:{t.col}: {line.s}"));
+        }
     }
 }
 
@@ -391,7 +399,7 @@ Str name(LccRefsTool *self)
 Str summary(LccRefsTool *self)
 {
     (void)self;
-    return SS("按词边界找符号引用，输出 文件:行: 原文");
+    return SS("用 C6 词法器找符号引用（忽略注释/字符串）");
 }
 
 Str schema(LccRefsTool *self)
@@ -461,6 +469,9 @@ test "repo_map 与 find_references" {
                           "import std.text.str;\n"
                           "struct LcxDemo { int x; };\n"
                           "int lcx_demo_fn(int a) { return a; }\n"
+                          "// int lcx_fake_fn(int x) { return x; }\n"
+                          "static const char *lcx_s = \"struct LcxFake\";\n"
+                          "// lcx_demo_fn 注释里的引用\n"
                           "test \"demo\" { }\n";
 
         f = fopen("lc-code-test.c6", "wb");
@@ -481,11 +492,17 @@ test "repo_map 与 find_references" {
         return err(4, "没有 struct");
     if (!r.body.contains(SS("lcx_demo_fn")))
         return err(5, "没有函数");
+    if (r.body.contains(SS("lcx_fake_fn")))
+        return err(8, "注释里的假函数被当成符号");
+    if (r.body.contains(SS("LcxFake")))
+        return err(9, "字符串里的假类型被当成符号");
     a.reset();
     if (try lcreg_invoke(&reg, SS("find_references"), &a, &far, &r) != 0
         || !r.ok)
         return err(6, "find_references 调用失败");
     if (!r.body.contains(SS("lcx_demo_fn")))
         return err(7, "没有找到引用");
+    if (r.body.contains(SS("注释里的引用")))
+        return err(10, "注释里的引用被算进来");
     remove("lc-code-test.c6");
 }
