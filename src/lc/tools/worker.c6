@@ -240,6 +240,68 @@ int!error invoke(LcwStopTool *self, Arena *a, Str *args, LcToolResult *out)
     return 0;
 }
 
+struct LcwSummaryTool {
+    LcMonitor *mon;
+};
+
+Str name(LcwSummaryTool *self)
+{
+    (void)self;
+    return SS("monitor_summary");
+}
+
+Str summary(LcwSummaryTool *self)
+{
+    (void)self;
+    return SS("监工汇总：worker 数量、状态、任务与最近消息");
+}
+
+Str schema(LcwSummaryTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\"}");
+}
+
+int!error invoke(LcwSummaryTool *self, Arena *a, Str *args,
+                 LcToolResult *out)
+{
+    char *buf = 0;
+    int cap = 0;
+    int n = 0;
+    int i = 0;
+
+    (void)args;
+    if (self == 0 || self->mon == 0 || a == 0 || out == 0)
+        return 0;
+    cap = a->room() - 128;
+    if (cap > 8192)
+        cap = 8192;
+    if (cap <= 0) {
+        return err(LCW_ECALL, "Arena 放不下汇总");
+    }
+    buf = a->alloc_str(cap);
+    if (buf == 0) {
+        return err(LCW_ECALL, "Arena 放不下汇总");
+    }
+    n = snprintf(buf, (size_t)cap, "workers=%d\n", self->mon->n);
+    for (i = 0; i < self->mon->n && n < cap - 1; i++) {
+        LcWorker *w = &self->mon->workers[i];
+        Str st = lcmon_state_name(w->state);
+
+        n += snprintf(buf + n, (size_t)(cap - n),
+                      "- %d %.*s | %.*s | %.*s\n",
+                      w->id, st.s.len, st.s.data,
+                      w->task.s.len, w->task.s.data,
+                      w->note.s.len, w->note.s.data);
+    }
+    out->ok = 1;
+    out->summary = lct_arena_str(a,
+                                str(f"监工汇总：{self->mon->n} 个 worker"));
+    out->body = str(buf);
+    out->evidence = SS("");
+    return 0;
+}
+
 int!error lcw_add_tools(LcRegistry *reg, LcMonitor *mon)
 {
     /* 同 plan：注册表只存指向具体对象的 interface，不能指向栈上局部。 */
@@ -247,16 +309,19 @@ int!error lcw_add_tools(LcRegistry *reg, LcMonitor *mon)
     static LcwMsgTool msg;
     static LcwListTool list;
     static LcwStopTool stop;
+    static LcwSummaryTool summary;
 
     spawn.mon = mon;
     msg.mon = mon;
     list.mon = mon;
     stop.mon = mon;
+    summary.mon = mon;
 
     try lcreg_add(reg, spawn);
     try lcreg_add(reg, msg);
     try lcreg_add(reg, list);
     try lcreg_add(reg, stop);
+    try lcreg_add(reg, summary);
     return 0;
 }
 
@@ -273,7 +338,7 @@ test "spawn/list/msg/stop" {
 
     lcmon_init(&mon);
     try lcw_add_tools(&reg, &mon);
-    if (lcreg_count(&reg) != 4)
+    if (lcreg_count(&reg) != 5)
         return err(1, "worker 工具数量不对");
     try lcreg_invoke(&reg, SS("spawn_worker"), &a, &sp, &r);
     if (!r.ok)
@@ -296,4 +361,12 @@ test "spawn/list/msg/stop" {
         return err(7, "stop 失败");
     if (!lcmon_state_name(mon.workers[0].state).eq(SS("stopped")))
         return err(8, "状态没改成 stopped");
+    a.reset();
+    try lcreg_invoke(&reg, SS("monitor_summary"), &a, &li, &r);
+    if (!r.ok)
+        return err(9, "monitor_summary 失败");
+    if (!r.body.contains(SS("workers=1"))
+        || !r.body.contains(SS("stopped"))
+        || !r.body.contains(SS("改登录页")))
+        return err(10, "监工汇总内容不对");
 }
