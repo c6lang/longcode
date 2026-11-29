@@ -30,6 +30,7 @@ enum Error {
     LCAGENT_ESTEP = 1,      /* 步数用尽 */
     LCAGENT_EINIT = 2,      /* 循环参数缺失 */
     LCAGENT_ECONFIRM = 3,   /* 未确认，拒绝执行/写入 */
+    LCAGENT_EASK = 4,       /* 非交互模式需要用户回答 */
 };
 
 struct LcAgent {
@@ -42,6 +43,7 @@ struct LcAgent {
     Arena *a;
     int max_steps;
     int confirmed;      /* 1 = 用户已确认计划 */
+    int interactive;    /* 1 = 可以读 stdin 回答 ask_user */
 };
 
 static int lcag_is_write(Str name)
@@ -75,6 +77,25 @@ static void lcag_log(LcAgent *ag, Str kind, Str detail)
     };
 }
 
+static int!error lcag_ask(LcAgent *ag, Str q)
+{
+    char line[512] = { 0 };
+    int n = 0;
+
+    if (ag == 0 || ag->st == 0)
+        return err(LCAGENT_EASK, "agent 状态为空");
+    printf("\n%.*s\n> ", q.s.len, q.s.data);
+    fflush(stdout);
+    if (fgets(line, sizeof line, stdin) == 0)
+        return err(LCAGENT_EASK, "没有读到用户回答");
+    n = (int)strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+        line[--n] = 0;
+    try lcst_set_answer(ag->st, str(line));
+    lcag_log(ag, SS("answer"), str(line));
+    return 0;
+}
+
 int!error lcagent_run(LcAgent *ag)
 {
     int step = 0;
@@ -102,6 +123,17 @@ int!error lcagent_run(LcAgent *ag)
             ag->a->reset();
             return e;
         };
+        if (call.name.eq(SS("ask_user"))
+            && r.evidence.eq(SS("needs_user"))) {
+            if (!ag->interactive) {
+                lcag_log(ag, SS("ask"), r.summary);
+                ag->a->reset();
+                return err(LCAGENT_EASK, r.summary);
+            }
+            try lcag_ask(ag, r.summary);
+            ag->a->reset();
+            continue;
+        }
         if (call.name.eq(SS("done"))) {
             lcag_log(ag, SS("done"), r.summary);
             if (r.ok)
@@ -197,6 +229,17 @@ confirmed:
     if (lines < 6)
         return err(7, "会话日志事件太少");
 
+    llm.ask_first = 1;
+    llm.step = 0;
+    ag.confirmed = 1;
+    lcagent_run(&ag) catch e {
+        if (e.id != LCAGENT_EASK)
+            return err(11, "非交互 ask_user 的错误码不对");
+        goto asked;
+    };
+    return err(12, "非交互 ask_user 没有暂停");
+
+asked:
     lcsess_close(&sess);
     (void)remove(proof);
     (void)remove(js);

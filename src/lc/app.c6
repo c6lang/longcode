@@ -122,8 +122,14 @@ task_logged:
     ag.a = &a;
     ag.max_steps = c->max_steps;
     ag.confirmed = c->yes;
+    ag.interactive = 0;
     rc = lcagent_run(&ag) catch e {
         lcsess_close(&sess);
+        if (e.id == LCAGENT_EASK) {
+            fprintf(stderr, "longcode: %s\n", e.msg);
+            printf("请在 TUI 里回答这个问题\n");
+            return 3;
+        }
         if (e.id == LCAGENT_ECONFIRM) {
             fprintf(stderr, "longcode: %s\n", e.msg);
             printf("计划: %.*s\n", st.plan.s.len, st.plan.s.data);
@@ -175,6 +181,7 @@ static int lcapp_tui(LcConfig *c)
     ag.a = &a;
     ag.max_steps = c->max_steps;
     ag.confirmed = c->yes;
+    ag.interactive = 1;
     tui.ag = &ag;
     tui.cfg = c;
     tui.task = c->task;

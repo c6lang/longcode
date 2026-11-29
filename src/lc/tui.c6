@@ -66,6 +66,8 @@ void lctui_draw(LcTui *t, FILE *out)
     }
     fprintf(out, "  worker %d 个，会话事件 %d 条\n",
             ag->mon->n, ag->sess->seq);
+    if (ag->st->answer.s.len > 0)
+        lctui_line(out, SS("回答"), ag->st->answer);
     if (t->last.s.len > 0)
         lctui_line(out, SS("最近"), t->last);
     fprintf(out, "────────────────────────────────────────\n");

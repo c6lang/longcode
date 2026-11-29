@@ -36,6 +36,7 @@ struct LcTodo {
 struct LcState {
     Str goal;
     Str plan;
+    Str answer;                  /* 最近一次用户回答 */
     LcTodo todos[LC_STATE_MAX_TODOS];
     int ntodos;
     Arena arena;                 /* 拥有 plan/todo 文本 */
@@ -62,6 +63,14 @@ int!error lcst_set_goal(LcState *s, Str goal)
     return 0;
 }
 
+int!error lcst_set_answer(LcState *s, Str answer)
+{
+    if (s == 0)
+        return err(LCST_ENOMEM, "状态为空");
+    s->answer = try lcst_dup(s, answer);
+    return 0;
+}
+
 int!error lcst_set_plan(LcState *s, Str plan)
 {
     s->plan = try lcst_dup(s, plan);
@@ -73,6 +82,7 @@ void lcst_init(LcState *s)
     s->arena = arena_make(s->storage, sizeof s->storage);
     s->goal = SS("");
     s->plan = SS("");
+    s->answer = SS("");
     s->ntodos = 0;
 }
 

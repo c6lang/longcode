@@ -43,6 +43,7 @@ struct LcLlm {
     Str api_key;
     Str proxy;
     int step;
+    int ask_first;   /* 测试用：先问一句再走 mock 脚本 */
 };
 
 void lcllm_init(LcLlm *l, LcConfig *c)
@@ -53,6 +54,7 @@ void lcllm_init(LcLlm *l, LcConfig *c)
     l->api_key = c->api_key;
     l->proxy = c->proxy;
     l->step = 0;
+    l->ask_first = 0;
     /* 默认配置就是 model=mock；即使 kind 还是缺省的 openai 也走 mock。 */
     if (l->model.eq(SS("mock")) || l->model.s.len == 0)
         l->kind = SS("mock");
@@ -61,6 +63,12 @@ void lcllm_init(LcLlm *l, LcConfig *c)
 /* mock 脚本：计划 → 待办 → 写文件 → 跑验收 → 读回 → done。 */
 static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
 {
+    if (l->ask_first && l->step == 0) {
+        out->name = SS("ask_user");
+        out->args = SS("{\"question\":\"需求确认？\"}");
+        l->step++;
+        return 0;
+    }
     switch (l->step) {
     case 0:
         out->name = SS("plan_write");
@@ -282,7 +290,9 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
              st != 0 ? st->goal.s.data : "",
              st != 0 ? st->plan.s.len : 0,
              st != 0 ? st->plan.s.data : "",
-             st != 0 ? st->ntodos : 0);
+             st != 0 ? st->ntodos : 0,
+             st != 0 ? st->answer.s.len : 0,
+             st != 0 ? st->answer.s.data : "");
     lcllm_esc(SS(sysprompt), esys, (int)sizeof esys);
     lcllm_esc(str(user), euser, (int)sizeof euser);
     if (l->api_key.s.len > 0) {
