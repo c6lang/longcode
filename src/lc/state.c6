@@ -30,8 +30,14 @@ struct LcTodo {
 };
 
 #define LC_STATE_MAX_TODOS 32
-
+#define LC_STATE_HISTORY_MAX 16
+#define LC_STATE_NOTE_MAX 512
 #define LC_STATE_STORAGE 32768
+
+struct LcNote {
+    Str kind;
+    Str text;
+};
 
 struct LcState {
     Str goal;
@@ -40,7 +46,10 @@ struct LcState {
     Str question;                /* 正在等用户回答的问题（非空 = 在问） */
     LcTodo todos[LC_STATE_MAX_TODOS];
     int ntodos;
-    Arena arena;                 /* 拥有 plan/todo 文本 */
+    LcNote history[LC_STATE_HISTORY_MAX];
+    int history_start;
+    int nhistory;
+    Arena arena;                 /* 拥有 plan/todo/历史文本 */
     u8 storage[LC_STATE_STORAGE];
 };
 
@@ -101,6 +110,8 @@ void lcst_init(LcState *s)
     s->answer = SS("");
     s->question = SS("");
     s->ntodos = 0;
+    s->history_start = 0;
+    s->nhistory = 0;
 }
 
 int!error lcst_add_todo(LcState *s, Str text, int status)
@@ -121,6 +132,42 @@ void lcst_clear_todos(LcState *s)
     s->ntodos = 0;
 }
 
+/* 最近观察的环形历史：满了丢最老的一条，新的永远留得下。 */
+int!error lcst_note(LcState *s, Str kind, Str text)
+{
+    int idx = 0;
+
+    if (s == 0)
+        return err(LCST_ENOMEM, "状态为空");
+    if (text.s.len > LC_STATE_NOTE_MAX)
+        text = text.take(LC_STATE_NOTE_MAX);
+    if (s->nhistory < LC_STATE_HISTORY_MAX) {
+        idx = (s->history_start + s->nhistory) % LC_STATE_HISTORY_MAX;
+        s->nhistory++;
+    } else {
+        idx = s->history_start;
+        s->history_start = (idx + 1) % LC_STATE_HISTORY_MAX;
+    }
+    s->history[idx].kind = try lcst_dup(s, kind);
+    s->history[idx].text = try lcst_dup(s, text);
+    return 0;
+}
+
+int lcst_history_count(LcState *s)
+{
+    return s != 0 ? s->nhistory : 0;
+}
+
+LcNote *lcst_history_at(LcState *s, int i)
+{
+    int idx = 0;
+
+    if (s == 0 || i < 0 || i >= s->nhistory)
+        return 0;
+    idx = (s->history_start + i) % LC_STATE_HISTORY_MAX;
+    return &s->history[idx];
+}
+
 Str lcst_status_name(int status)
 {
     if (status == TODO_DONE)
@@ -137,6 +184,29 @@ int lcst_status_of(Str s)
     if (s.eq(SS("doing")))
         return TODO_DOING;
     return TODO_PENDING;
+}
+
+test "状态历史保留最近 16 条" {
+    LcState s = { 0 };
+    LcNote *note = 0;
+    char buf[32] = { 0 };
+    int i = 0;
+
+    lcst_init(&s);
+    for (i = 0; i < 20; i++) {
+        snprintf(buf, sizeof buf, "n%d", i);
+        try lcst_note(&s, SS("run"), str(buf));
+    }
+    if (lcst_history_count(&s) != LC_STATE_HISTORY_MAX)
+        return err(1, "历史上限不对");
+    note = lcst_history_at(&s, 0);
+    if (note == 0 || !note->text.eq(SS("n4")))
+        return err(2, "最老的一条不是 n4");
+    note = lcst_history_at(&s, LC_STATE_HISTORY_MAX - 1);
+    if (note == 0 || !note->text.eq(SS("n19")))
+        return err(3, "最新的一条不是 n19");
+    if (lcst_history_at(&s, LC_STATE_HISTORY_MAX) != 0)
+        return err(4, "越界历史没有返回空");
 }
 
 test "待办增删与状态名" {

@@ -345,6 +345,42 @@ static Str!error lcllm_reply_content(Arena *a, Str body, char *out, int cap)
     return str(out);
 }
 
+/* 状态摘要 + 最近观察； bounded 到 HTTP 请求自带的用户提示缓冲。 */
+static void lcllm_user_prompt(LcState *st, char *out, int cap)
+{
+    int n = 0;
+    int i = 0;
+
+    if (out == 0 || cap < 2)
+        return;
+    out[0] = 0;
+    n = snprintf(out, (size_t)cap,
+                 "目标：%.*s\n计划：%.*s\n待办：%d 条\n最新用户补充：%.*s\n",
+                 st != 0 ? st->goal.s.len : 0,
+                 st != 0 ? st->goal.s.data : "",
+                 st != 0 ? st->plan.s.len : 0,
+                 st != 0 ? st->plan.s.data : "",
+                 st != 0 ? st->ntodos : 0,
+                 st != 0 ? st->answer.s.len : 0,
+                 st != 0 ? st->answer.s.data : "");
+    if (n < 0 || n >= cap)
+        return;
+    if (st != 0 && lcst_history_count(st) > 0) {
+        n += snprintf(out + n, (size_t)(cap - n), "最近动作：\n");
+        for (i = 0; i < lcst_history_count(st) && n < cap - 1; i++) {
+            LcNote *note = lcst_history_at(st, i);
+
+            if (note == 0)
+                break;
+            n += snprintf(out + n, (size_t)(cap - n), "- %.*s: %.*s\n",
+                          note->kind.s.len, note->kind.s.data,
+                          note->text.s.len, note->text.s.data);
+        }
+    }
+    if (n < cap)
+        (void)snprintf(out + n, (size_t)(cap - n), "请给出下一步工具调用。");
+}
+
 /* 一次 HTTP(S) POST；http:// 可以走代理，https 走 CONNECT 或直连。 */
 static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
 {
@@ -439,16 +475,7 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
         snprintf(target, sizeof target, "%s", path);
     }
 
-    snprintf(user, sizeof user,
-             "目标：%.*s\n计划：%.*s\n待办：%d 条\n"
-             "最新用户补充：%.*s\n请给出下一步工具调用。",
-             st != 0 ? st->goal.s.len : 0,
-             st != 0 ? st->goal.s.data : "",
-             st != 0 ? st->plan.s.len : 0,
-             st != 0 ? st->plan.s.data : "",
-             st != 0 ? st->ntodos : 0,
-             st != 0 ? st->answer.s.len : 0,
-             st != 0 ? st->answer.s.data : "");
+    lcllm_user_prompt(st, user, (int)sizeof user);
     lcllm_esc(sysprompt, esys, (int)sizeof esys);
     lcllm_esc(str(user), euser, (int)sizeof euser);
     snprintf(body, sizeof body,
@@ -664,4 +691,24 @@ test "非 SSE 回复仍可解析" {
         return err(1, "非 SSE 回复解析错了工具名");
     if (!call.args.eq(SS("{}")))
         return err(2, "非 SSE 回复解析错了参数");
+}
+
+test "提示词包含最近工具观察" {
+    LcState st = { 0 };
+    char out[4096] = { 0 };
+
+    lcst_init(&st);
+    try lcst_set_goal(&st, SS("长程任务"));
+    try lcst_set_plan(&st, SS("先读再写"));
+    try lcst_set_answer(&st, SS("验收用 make test"));
+    try lcst_note(&st, SS("write_file"), SS("写入 agent-proof.txt"));
+    lcllm_user_prompt(&st, out, (int)sizeof out);
+    if (!str(out).contains(SS("目标：长程任务")))
+        return err(1, "目标没进提示词");
+    if (!str(out).contains(SS("验收用 make test")))
+        return err(2, "用户补充没进提示词");
+    if (!str(out).contains(SS("最近动作：")))
+        return err(3, "缺少最近动作小节");
+    if (!str(out).contains(SS("写入 agent-proof.txt")))
+        return err(4, "工具观察没进提示词");
 }

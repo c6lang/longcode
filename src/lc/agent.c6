@@ -130,6 +130,17 @@ static void lcag_log(LcAgent *ag, Str kind, Str detail)
     };
 }
 
+/* 工具结果也进模型上下文；历史写失败不影响主循环。 */
+static void lcag_remember(LcAgent *ag, Str kind, Str text)
+{
+    if (ag == 0 || ag->st == 0)
+        return;
+    lcst_note(ag->st, kind, text) catch e {
+        (void)e;
+        return;
+    };
+}
+
 /* 子代理退出前自己收口：台账状态与汇总事件都由它写进最终快照。 */
 static void lcag_worker_summary(LcAgent *ag, int rc)
 {
@@ -376,6 +387,7 @@ int!error lcagent_run(LcAgent *ag)
             lcag_log(ag, SS("monitor"), r.summary);
         else
             lcag_log(ag, call.name, r.summary);
+        lcag_remember(ag, call.name, r.summary);
         lcag_snapshot(ag);
         ag->a->reset();
     }
