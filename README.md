@@ -67,6 +67,11 @@ AES-128-GCM / ChaCha20-Poly1305，证书链结构校验），配 `proxy` 时先�
 - 不引 Node/Python/浏览器/插件运行时；
 - `make link-audit` 是每次构建的机器判据。
 
+## 发布文章
+
+- [中文发布稿：别再用 Python 套壳了](docs/launch-0.1.0.zh.md)
+- [English launch post: Stop Shipping Your Coding Agent With a Runtime](docs/launch-0.1.0.en.md)
+
 ## 设计
 
 见 [docs/design.md](docs/design.md)：状态机、工具协议、异步 TUI、
