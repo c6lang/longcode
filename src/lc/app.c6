@@ -23,6 +23,9 @@ import lc.tools.code;
 import lc.state;
 import lc.verify;
 import lc.monitor;
+import lc.agent;
+import lc.llm;
+import lc.session;
 import lc.tools.plan;
 import lc.tools.memory;
 import lc.tools.worker;
@@ -74,8 +77,52 @@ static int lcapp_demo(LcConfig *c)
 
 static int lcapp_headless(LcConfig *c)
 {
-    printf("%s\n", f"longcode: headless 尚未接通（task = {c->task.s}）");
-    return 3;
+    static LcRegistry reg;
+    static LcState st;
+    static LcVerify v;
+    static LcMonitor mon;
+    static LcLlm llm;
+    static LcSession sess;
+    static LcAgent ag;
+    static u8 buf[262144];
+    Arena a = arena_make(buf, sizeof buf);
+    int rc = 0;
+
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcapp_register_tools(&reg, &st, &v, &mon) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    lcllm_init(&llm, c);
+    lcsess_open(&sess, c->workspace) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    lcsess_event(&sess, SS("task"), c->task) catch e {
+        (void)e;
+        goto task_logged;
+    };
+task_logged:
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    ag.a = &a;
+    ag.max_steps = c->max_steps;
+    rc = lcagent_run(&ag) catch e {
+        lcsess_close(&sess);
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 1;
+    };
+    lcsess_close(&sess);
+    printf("longcode: 完成（provider=%.*s, model=%.*s）\n",
+           c->provider.s.len, c->provider.s.data,
+           c->model.s.len, c->model.s.data);
+    return rc;
 }
 
 static int lcapp_tui(LcConfig *c)

@@ -18,3 +18,4 @@ lc.tools.memory 0x610e
 lc.monitor 0x610f
 lc.tools.worker 0x6110
 lc.provider 0x6111
+lc.session 0x6112

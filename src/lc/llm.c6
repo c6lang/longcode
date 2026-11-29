@@ -1,0 +1,119 @@
+/* lc/llm —— 模型客户端抽象。
+ *
+ * v0 只实现 mock：按固定脚本吐工具调用，用于打通垂直切片和离线测试。
+ * 真实 HTTP 客户端（OpenAI 兼容 / Anthropic / Ollama）后续接在
+ * lcllm_next 里；provider 的 base_url/model/api_key/proxy 已从 lc.provider
+ * 带进来，proxy 按 HTTP CONNECT 语义交给传输层。
+ */
+module lc.llm;
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+import lc.cfg;
+import lc.state;
+
+enum Error {
+    LLLM_EDONE = 1,      /* mock 脚本结束 */
+    LLLM_ENET = 2,       /* 真实供应商尚未接通 */
+    LLLM_EARGS = 3,      /* 参数为空 */
+};
+
+struct LcToolCall {
+    Str name;
+    Str args;
+};
+
+struct LcLlm {
+    Str kind;        /* mock / openai / ollama / anthropic */
+    Str base_url;
+    Str model;
+    Str api_key;
+    Str proxy;
+    int step;
+};
+
+void lcllm_init(LcLlm *l, LcConfig *c)
+{
+    l->kind = c->provider_kind;
+    l->base_url = c->base_url;
+    l->model = c->model;
+    l->api_key = c->api_key;
+    l->proxy = c->proxy;
+    l->step = 0;
+    /* 默认配置就是 model=mock；即使 kind 还是缺省的 openai 也走 mock。 */
+    if (l->model.eq(SS("mock")) || l->model.s.len == 0)
+        l->kind = SS("mock");
+}
+
+/* mock 脚本：计划 → 待办 → 写文件 → 跑验收 → 读回 → done。 */
+static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
+{
+    switch (l->step) {
+    case 0:
+        out->name = SS("plan_write");
+        out->args = SS("{\"plan\":\"写证明文件，跑一条验收命令，读回后标记完成\"}");
+        break;
+    case 1:
+        out->name = SS("todo_write");
+        out->args = SS("{\"todos\":["
+                       "{\"text\":\"写 agent-proof.txt\",\"status\":\"done\"},"
+                       "{\"text\":\"跑验收命令\",\"status\":\"done\"}]}");
+        break;
+    case 2:
+        out->name = SS("write_file");
+        out->args = SS("{\"path\":\"agent-proof.txt\","
+                       "\"content\":\"longcode agent ok\\n\"}");
+        break;
+    case 3:
+        out->name = SS("run");
+        out->args = SS("{\"cmd\":\"true\"}");
+        break;
+    case 4:
+        out->name = SS("read_file");
+        out->args = SS("{\"path\":\"agent-proof.txt\"}");
+        break;
+    case 5:
+        out->name = SS("done");
+        out->args = SS("{\"summary\":\"mock 任务完成\"}");
+        break;
+    default:
+        return err(LLLM_EDONE, "mock 脚本结束");
+    }
+    l->step++;
+    return 0;
+}
+
+int!error lcllm_next(LcLlm *l, LcState *st, LcToolCall *out)
+{
+    (void)st;
+    if (l == 0 || out == 0)
+        return err(LLLM_EARGS, "模型调用输出为空");
+    if (l->kind.eq(SS("mock")))
+        return try lcllm_mock(l, out);
+    return err(LLLM_ENET, "真实 HTTP 供应商尚未接通（proxy 已记录）");
+}
+
+test "mock 按脚本吐调用" {
+    LcConfig c = lcfg_literal();
+    LcLlm l = { 0 };
+    LcToolCall call = { 0 };
+
+    lcllm_init(&l, &c);
+    if (!l.kind.eq(SS("mock")))
+        return err(1, "默认配置应该走 mock");
+    try lcllm_next(&l, 0, &call);
+    if (!call.name.eq(SS("plan_write")))
+        return err(2, "第一步不是 plan_write");
+    try lcllm_next(&l, 0, &call);
+    if (!call.name.eq(SS("todo_write")))
+        return err(3, "第二步不是 todo_write");
+    l.step = 6;
+    lcllm_next(&l, 0, &call) catch e {
+        if (e.id != LLLM_EDONE)
+            return err(4, "脚本结束后错误码不对");
+        return 0;
+    };
+    return err(5, "脚本结束后没有报错");
+}

@@ -1,0 +1,178 @@
+/* lc/agent —— 自主回合循环。
+ *
+ * 一轮：问模型要一个工具调用 → 调工具 → 把结果写进会话日志 → 按工具
+ * 类型更新证据闸门 → 直到 done 或步数用尽。v0 的模型是 mock，但循环、
+ * 工具协议、证据闸门和日志都是真的。
+ */
+module lc.agent;
+
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+import lc.cfg;
+import lc.tool;
+import lc.tools.fs;
+import lc.tools.exec;
+import lc.tools.plan;
+import lc.state;
+import lc.verify;
+import lc.monitor;
+import lc.llm;
+import lc.session;
+
+enum Error {
+    LCAGENT_ESTEP = 1,   /* 步数用尽 */
+    LCAGENT_EINIT = 2,   /* 循环参数缺失 */
+};
+
+struct LcAgent {
+    LcRegistry *reg;
+    LcState *st;
+    LcVerify *v;
+    LcMonitor *mon;
+    LcLlm *llm;
+    LcSession *sess;
+    Arena *a;
+    int max_steps;
+};
+
+static int lcag_is_write(Str name)
+{
+    return name.eq(SS("write_file")) || name.eq(SS("edit_file"))
+        || name.eq(SS("apply_patch"));
+}
+
+static int lcag_is_check(Str name)
+{
+    return name.eq(SS("run")) || name.eq(SS("build"))
+        || name.eq(SS("test"));
+}
+
+static void lcag_log(LcAgent *ag, Str kind, Str detail)
+{
+    lcsess_event(ag->sess, kind, detail) catch e {
+        (void)e;
+        return;
+    };
+}
+
+int!error lcagent_run(LcAgent *ag)
+{
+    int step = 0;
+
+    if (ag == 0 || ag->reg == 0 || ag->st == 0 || ag->v == 0
+        || ag->llm == 0 || ag->a == 0)
+        return err(LCAGENT_EINIT, "agent 初始化不完整");
+    for (step = 0; step < ag->max_steps; step++) {
+        LcToolCall call = { 0 };
+        LcToolResult r = { 0 };
+
+        lcllm_next(ag->llm, ag->st, &call) catch e {
+            if (e.id == LLLM_EDONE)
+                return 0;
+            return e;
+        };
+        lcreg_invoke(ag->reg, call.name, ag->a, &call.args, &r) catch e {
+            lcag_log(ag, SS("tool_error"), e.msg);
+            ag->a->reset();
+            return e;
+        };
+        if (call.name.eq(SS("done"))) {
+            lcag_log(ag, SS("done"), r.summary);
+            if (r.ok)
+                return 0;
+            ag->a->reset();
+            continue;
+        }
+        if (r.ok && lcag_is_write(call.name))
+            lcv_change(ag->v);
+        if (r.ok && lcag_is_check(call.name))
+            lcv_note(ag->v, call.name, 0);
+        lcag_log(ag, call.name, r.summary);
+        ag->a->reset();
+    }
+    return err(LCAGENT_ESTEP, "步数用尽仍未完成");
+}
+
+test "mock 垂直切片：写文件、验收、done" {
+    LcRegistry reg = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    LcLlm llm = { 0 };
+    LcSession sess = { 0 };
+    LcAgent ag = { 0 };
+    LcConfig c = lcfg_literal();
+    static u8 buf[262144];
+    Arena a = arena_make(buf, sizeof buf);
+    char cwd[512] = { 0 };
+    char dir[128] = { 0 };
+    char proof[160] = { 0 };
+    char js[200] = { 0 };
+    char line[256] = { 0 };
+    FILE *f = 0;
+    int lines = 0;
+
+    if (getcwd(cwd, sizeof cwd) == 0)
+        return err(1, "取当前目录失败");
+    snprintf(dir, sizeof dir, "/tmp/lcagent-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    if (chdir(dir) != 0)
+        return err(2, "进临时工作区失败");
+
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcllm_init(&llm, &c);
+    try lcsess_open(&sess, SS("."));
+    try lcreg_add_builtin(&reg);
+    try lcfs_add_tools(&reg);
+    try lcex_add_tools(&reg);
+    try lcplan_add_tools(&reg, &st, &v);
+
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    ag.a = &a;
+    ag.max_steps = 8;
+    try lcagent_run(&ag);
+
+    if (!lcv_ready(&v))
+        return err(3, "跑完后证据不齐");
+    snprintf(proof, sizeof proof, "%s/agent-proof.txt", dir);
+    f = fopen(proof, "rb");
+    if (f == 0)
+        return err(4, "证明文件没生成");
+    if (fgets(line, sizeof line, f) == 0 || !str(line).contains(SS("ok")))
+        return err(5, "证明文件内容不对");
+    fclose(f);
+
+    snprintf(js, sizeof js, "%s/.longcode/session.jsonl", dir);
+    f = fopen(js, "rb");
+    if (f == 0)
+        return err(6, "会话日志没生成");
+    while (fgets(line, sizeof line, f) != 0)
+        lines++;
+    fclose(f);
+    if (lines < 6)
+        return err(7, "会话日志事件太少");
+
+    lcsess_close(&sess);
+    (void)remove(proof);
+    (void)remove(js);
+    snprintf(js, sizeof js, "%s/.longcode", dir);
+    (void)rmdir(js);
+    (void)rmdir(dir);
+    if (chdir(cwd) != 0)
+        return err(8, "回不到原目录");
+    (void)lines;
+}
