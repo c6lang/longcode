@@ -4,8 +4,8 @@
  * OpenAI 兼容的 `/chat/completions`，把模型回复解析成
  * `{"tool":"...","args":"{...}"}`（args 用字符串，避免再实现一遍 JSON
  * 序列化）。base_url 是 http:// 时支持 HTTP 代理（绝对 URI 转发）；
- * https:// 走 std.net.tlsclient（TLS 1.3）；https 经 HTTP 代理的 CONNECT
- * 隧道还没接，明确报错，不静默降级。
+ * https:// 走 std.net.tlsclient（TLS 1.3），经 HTTP 代理时先 CONNECT。
+ * 响应支持普通 JSON 与 text/event-stream 两种形状。
  */
 module lc.llm;
 
@@ -274,7 +274,78 @@ static int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
     return 0;
 }
 
-/* 一次 HTTP(S) POST；http:// 可以走代理，https 直连。 */
+/* SSE: 每个 data 事件是一行 JSON；只取 choices[0].delta.content。 */
+static int!error lcllm_sse_content(Arena *a, Str raw, char *out, int cap)
+{
+    Str src = { 0 };
+    int used = 0;
+
+    if (a == 0 || out == 0 || cap < 2)
+        return err(LLLM_EARGS, "SSE 输出缓冲为空");
+    out[0] = 0;
+    src = raw;
+    foreach (Str line = (&src)->lines()) {
+        Str data = { 0 };
+        Json doc = { 0 };
+        Json *choices = 0;
+        Json *first = 0;
+        Json *delta = 0;
+        Str piece = { 0 };
+
+        if (!line.starts_with(S("data:")))
+            continue;
+        data = (Str){ (char[:]){ line.s.data + 5, line.s.len - 5 } };
+        data = (&data)->trim_left();
+        if (data.eq(SS("[DONE]")))
+            break;
+        doc = try a->json_parse(data);
+        choices = doc.get("choices");
+        first = choices != 0 ? choices->at(0) : 0;
+        delta = first != 0 ? first->get("delta") : 0;
+        piece = delta != 0 ? delta->get_str("content", "") : SS("");
+        if (piece.s.len + used >= cap)
+            return err(LLLM_EPROTO, "SSE content 超出缓冲");
+        memcpy(out + used, piece.s.data, (usize)piece.s.len);
+        used += piece.s.len;
+        out[used] = 0;
+    }
+    if (used == 0)
+        return err(LLLM_EPROTO, "SSE 没有 content");
+    return used;
+}
+
+/* 普通 JSON 与 SSE 都归一到同一段工具调用 JSON。 */
+static Str!error lcllm_reply_content(Arena *a, Str body, char *out, int cap)
+{
+    Str b = { 0 };
+    Json doc = { 0 };
+    Json *choices = 0;
+    Json *first = 0;
+    Json *msg = 0;
+    Str content = { 0 };
+
+    if (a == 0 || out == 0 || cap < 2)
+        return err(LLLM_EARGS, "回复缓冲为空");
+    b = body.trim_left();
+    if (b.starts_with(S("data:"))) {
+        try lcllm_sse_content(a, body, out, cap);
+        return str(out);
+    }
+    doc = try a->json_parse(body);
+    choices = doc.get("choices");
+    first = choices != 0 ? choices->at(0) : 0;
+    msg = first != 0 ? first->get("message") : 0;
+    if (msg == 0)
+        return err(LLLM_EPROTO, "回复缺 choices[0].message");
+    content = msg->get_str("content", "");
+    if (content.s.len == 0 || content.s.len >= cap)
+        return err(LLLM_EPROTO, "回复 content 为空或超出缓冲");
+    memcpy(out, content.s.data, (usize)content.s.len);
+    out[content.s.len] = 0;
+    return str(out);
+}
+
+/* 一次 HTTP(S) POST；http:// 可以走代理，https 走 CONNECT 或直连。 */
 static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
 {
     Str sysprompt = l->role == LLLM_WORKER
@@ -304,14 +375,11 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     char req[8192] = { 0 };
     char raw[65536] = { 0 };
     char rbody[32768] = { 0 };
+    char content_buf[16384] = { 0 };
     Url bu = { 0 };
     Url pu = { 0 };
     Tcp sock = { 0 };
     Response res = { 0 };
-    Json doc = { 0 };
-    Json *choices = 0;
-    Json *first = 0;
-    Json *msg = 0;
     Str content = { { (char *)0, 0 } };
     Str rs = { { (char *)0, 0 } };
     int port = 0;
@@ -383,19 +451,11 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
              st != 0 ? st->answer.s.data : "");
     lcllm_esc(sysprompt, esys, (int)sizeof esys);
     lcllm_esc(str(user), euser, (int)sizeof euser);
-    if (l->api_key.s.len > 0) {
-        snprintf(body, sizeof body,
-                 "{\"model\":\"%.*s\",\"temperature\":0,"
-                 "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
-                 "{\"role\":\"user\",\"content\":\"%s\"}]}",
-                 l->model.s.len, l->model.s.data, esys, euser);
-    } else {
-        snprintf(body, sizeof body,
-                 "{\"model\":\"%.*s\",\"temperature\":0,"
-                 "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
-                 "{\"role\":\"user\",\"content\":\"%s\"}]}",
-                 l->model.s.len, l->model.s.data, esys, euser);
-    }
+    snprintf(body, sizeof body,
+             "{\"model\":\"%.*s\",\"temperature\":0,\"stream\":true,"
+             "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+             "{\"role\":\"user\",\"content\":\"%s\"}]}",
+             l->model.s.len, l->model.s.data, esys, euser);
     blen = (int)strlen(body);
     if (l->api_key.s.len > 0)
         snprintf(auth, sizeof auth, "Authorization: Bearer %.*s\r\n",
@@ -462,15 +522,8 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
         return err(LLLM_EPROTO, "HTTP 响应解析失败");
     if (res.status < 200 || res.status >= 300)
         return err(LLLM_EHTTP, "供应商返回非 2xx");
-    doc = try a->json_parse(res.body);
-    choices = doc.get("choices");
-    first = choices != 0 ? choices->at(0) : 0;
-    msg = first != 0 ? first->get("message") : 0;
-    if (msg == 0)
-        return err(LLLM_EPROTO, "回复缺 choices[0].message");
-    content = msg->get_str("content", "");
-    if (content.s.len == 0)
-        return err(LLLM_EPROTO, "回复 content 为空");
+    content = try lcllm_reply_content(a, str(res.body), content_buf,
+                                     (int)sizeof content_buf);
     return try lcllm_parse_reply(a, content, out);
 }
 
@@ -564,4 +617,51 @@ test "https 连不上时报 ENET" {
         return 0;
     };
     return err(2, "https 没有报错");
+}
+
+test "SSE 分块拼出工具调用" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char p1[256] = { 0 };
+    char p2[256] = { 0 };
+    char e1[512] = { 0 };
+    char e2[512] = { 0 };
+    char raw[1200] = { 0 };
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str part1 = SS("{\"tool\":\"monitor_msg\",");
+    Str part2 = SS("\"args\":\"{\\\"message\\\":\\\"ok\\\"}\"}");
+
+    lcllm_esc(part1, p1, (int)sizeof p1);
+    lcllm_esc(part2, p2, (int)sizeof p2);
+    snprintf(e1, sizeof e1,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
+             p1);
+    snprintf(e2, sizeof e2,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
+             p2);
+    snprintf(raw, sizeof raw, "%s%sdata: [DONE]\n", e1, e2);
+    try lcllm_sse_content(&a, str(raw), content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("monitor_msg")))
+        return err(1, "SSE 分块没拼出正确的工具名");
+    if (!call.args.eq(SS("{\"message\":\"ok\"}")))
+        return err(2, "SSE 分块没拼出正确的参数");
+}
+
+test "非 SSE 回复仍可解析" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str body = SS("{\"choices\":[{\"message\":{\"content\":"
+                  "\"{\\\"tool\\\":\\\"done\\\",\\\"args\\\":"
+                  "\\\"{}\\\"}\"}}]}");
+
+    try lcllm_reply_content(&a, body, content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("done")))
+        return err(1, "非 SSE 回复解析错了工具名");
+    if (!call.args.eq(SS("{}")))
+        return err(2, "非 SSE 回复解析错了参数");
 }
