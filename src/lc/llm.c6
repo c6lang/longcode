@@ -23,20 +23,7 @@ import std.net.tlsclient;
 import std.data.json;
 import lc.cfg;
 import lc.state;
-
-enum Error {
-    LLLM_EDONE = 1,      /* mock 脚本结束 */
-    LLLM_ENET = 2,       /* 连不上供应商 */
-    LLLM_EARGS = 3,      /* 参数为空 */
-    LLLM_ETLS = 4,       /* HTTPS 传输尚未接通 */
-    LLLM_EPROTO = 5,     /* 回复不符合约定 */
-    LLLM_EHTTP = 6,      /* 供应商返回非 2xx */
-};
-
-struct LcToolCall {
-    Str name;
-    Str args;
-};
+import lc.llm_reply;
 
 enum LcLlmRole {
     LLLM_SUPERVISOR = 0,     /* 只讨论、写计划、派子代理 */
@@ -180,15 +167,6 @@ static int!error lcllm_mock(LcLlm *l, LcToolCall *out)
     return lcllm_mock_supervisor(l, out);
 }
 
-static Str!error lcllm_dup(Arena *a, Str src)
-{
-    char *p = try a->alloc_str(src.s.len);
-    Str out = { { p, src.s.len } };
-
-    memcpy(p, src.s.data, (usize)src.s.len);
-    return out;
-}
-
 /* 把 JSON 字符串转义后写进 out（调用方给足够大的缓冲）。 */
 static void lcllm_esc(Str in, char *out, int cap)
 {
@@ -224,125 +202,6 @@ static int!error lcllm_cstr(Str in, char *out, int cap)
     memcpy(out, in.s.data, (usize)in.s.len);
     out[in.s.len] = 0;
     return 0;
-}
-
-/* 模型回复的内容字段：允许 ```json 围栏，解析成工具调用。 */
-static int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
-{
-    int start = 0;
-    int end = content.s.len;
-    Json doc = { 0 };
-    Json *tool = 0;
-    Json *args = 0;
-
-    if (a == 0)
-        return err(LLLM_EARGS, "解析模型回复需要 Arena");
-    while (start < end && (content.s.data[start] == ' '
-                           || content.s.data[start] == '\n'
-                           || content.s.data[start] == '\r'
-                           || content.s.data[start] == '\t'))
-        start++;
-    if (end - start >= 3 && content.s.data[start] == '`') {
-        while (start < end && content.s.data[start] != '\n')
-            start++;
-        if (start < end)
-            start++;
-    }
-    while (end > start && (content.s.data[end - 1] == ' '
-                           || content.s.data[end - 1] == '\n'
-                           || content.s.data[end - 1] == '\r'
-                           || content.s.data[end - 1] == '\t'))
-        end--;
-    if (end - start >= 3 && content.s.data[end - 1] == '`') {
-        while (end > start && content.s.data[end - 1] == '`')
-            end--;
-        while (end > start && content.s.data[end - 1] == '\n')
-            end--;
-    }
-    doc = try a->json_parse((Str){ { content.s.data + start, end - start } });
-    tool = doc.get("tool");
-    if (tool == 0)
-        tool = doc.get("name");
-    args = doc.get("args");
-    if (tool == 0 || tool->kind != JSTR || args == 0)
-        return err(LLLM_EPROTO, "模型回复缺 tool/args");
-    out->name = try lcllm_dup(a, tool->s);
-    if (args->kind == JSTR)
-        out->args = try lcllm_dup(a, args->s);
-    else
-        return err(LLLM_EPROTO, "args 必须是 JSON 字符串");
-    return 0;
-}
-
-/* SSE: 每个 data 事件是一行 JSON；只取 choices[0].delta.content。 */
-static int!error lcllm_sse_content(Arena *a, Str raw, char *out, int cap)
-{
-    Str src = { 0 };
-    int used = 0;
-
-    if (a == 0 || out == 0 || cap < 2)
-        return err(LLLM_EARGS, "SSE 输出缓冲为空");
-    out[0] = 0;
-    src = raw;
-    foreach (Str line = (&src)->lines()) {
-        Str data = { 0 };
-        Json doc = { 0 };
-        Json *choices = 0;
-        Json *first = 0;
-        Json *delta = 0;
-        Str piece = { 0 };
-
-        if (!line.starts_with(S("data:")))
-            continue;
-        data = (Str){ (char[:]){ line.s.data + 5, line.s.len - 5 } };
-        data = (&data)->trim_left();
-        if (data.eq(SS("[DONE]")))
-            break;
-        doc = try a->json_parse(data);
-        choices = doc.get("choices");
-        first = choices != 0 ? choices->at(0) : 0;
-        delta = first != 0 ? first->get("delta") : 0;
-        piece = delta != 0 ? delta->get_str("content", "") : SS("");
-        if (piece.s.len + used >= cap)
-            return err(LLLM_EPROTO, "SSE content 超出缓冲");
-        memcpy(out + used, piece.s.data, (usize)piece.s.len);
-        used += piece.s.len;
-        out[used] = 0;
-    }
-    if (used == 0)
-        return err(LLLM_EPROTO, "SSE 没有 content");
-    return used;
-}
-
-/* 普通 JSON 与 SSE 都归一到同一段工具调用 JSON。 */
-static Str!error lcllm_reply_content(Arena *a, Str body, char *out, int cap)
-{
-    Str b = { 0 };
-    Json doc = { 0 };
-    Json *choices = 0;
-    Json *first = 0;
-    Json *msg = 0;
-    Str content = { 0 };
-
-    if (a == 0 || out == 0 || cap < 2)
-        return err(LLLM_EARGS, "回复缓冲为空");
-    b = body.trim_left();
-    if (b.starts_with(S("data:"))) {
-        try lcllm_sse_content(a, body, out, cap);
-        return str(out);
-    }
-    doc = try a->json_parse(body);
-    choices = doc.get("choices");
-    first = choices != 0 ? choices->at(0) : 0;
-    msg = first != 0 ? first->get("message") : 0;
-    if (msg == 0)
-        return err(LLLM_EPROTO, "回复缺 choices[0].message");
-    content = msg->get_str("content", "");
-    if (content.s.len == 0 || content.s.len >= cap)
-        return err(LLLM_EPROTO, "回复 content 为空或超出缓冲");
-    memcpy(out, content.s.data, (usize)content.s.len);
-    out[content.s.len] = 0;
-    return str(out);
 }
 
 /* 状态摘要 + 最近观察； bounded 到 HTTP 请求自带的用户提示缓冲。 */
@@ -481,7 +340,15 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     snprintf(body, sizeof body,
              "{\"model\":\"%.*s\",\"temperature\":0,\"stream\":true,"
              "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
-             "{\"role\":\"user\",\"content\":\"%s\"}]}",
+             "{\"role\":\"user\",\"content\":\"%s\"}],"
+             "\"tools\":[{\"type\":\"function\",\"function\":{"
+             "\"name\":\"longcode_tool\","
+             "\"description\":\"执行 longcode 工具：tool 是工具名，"
+             "args 是参数 JSON。\","
+             "\"parameters\":{\"type\":\"object\",\"properties\":{"
+             "\"tool\":{\"type\":\"string\"},"
+             "\"args\":{\"type\":\"object\"}},"
+             "\"required\":[\"tool\",\"args\"]}}}]}",
              l->model.s.len, l->model.s.data, esys, euser);
     blen = (int)strlen(body);
     if (l->api_key.s.len > 0)
@@ -614,20 +481,6 @@ test "mock 按脚本吐调用" {
     return err(11, "子代理脚本结束后没有报错");
 }
 
-test "解析模型回复里的工具调用" {
-    static u8 buf[65536];
-    Arena a = arena_make(buf, sizeof buf);
-    LcToolCall call = { 0 };
-
-    try lcllm_parse_reply(&a, SS("```json\n"
-        "{\"tool\":\"write_file\",\"args\":\"{\\\"path\\\":\\\"x\\\"}\"}\n"
-        "```"), &call);
-    if (!call.name.eq(SS("write_file")))
-        return err(1, "工具名不对");
-    if (!call.args.eq(SS("{\"path\":\"x\"}")))
-        return err(2, "参数串不对");
-}
-
 test "https 连不上时报 ENET" {
     LcConfig c = lcfg_literal();
     LcLlm l = { 0 };
@@ -644,53 +497,6 @@ test "https 连不上时报 ENET" {
         return 0;
     };
     return err(2, "https 没有报错");
-}
-
-test "SSE 分块拼出工具调用" {
-    static u8 buf[65536];
-    Arena a = arena_make(buf, sizeof buf);
-    char p1[256] = { 0 };
-    char p2[256] = { 0 };
-    char e1[512] = { 0 };
-    char e2[512] = { 0 };
-    char raw[1200] = { 0 };
-    char content[1024] = { 0 };
-    LcToolCall call = { 0 };
-    Str part1 = SS("{\"tool\":\"monitor_msg\",");
-    Str part2 = SS("\"args\":\"{\\\"message\\\":\\\"ok\\\"}\"}");
-
-    lcllm_esc(part1, p1, (int)sizeof p1);
-    lcllm_esc(part2, p2, (int)sizeof p2);
-    snprintf(e1, sizeof e1,
-             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
-             p1);
-    snprintf(e2, sizeof e2,
-             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
-             p2);
-    snprintf(raw, sizeof raw, "%s%sdata: [DONE]\n", e1, e2);
-    try lcllm_sse_content(&a, str(raw), content, (int)sizeof content);
-    try lcllm_parse_reply(&a, str(content), &call);
-    if (!call.name.eq(SS("monitor_msg")))
-        return err(1, "SSE 分块没拼出正确的工具名");
-    if (!call.args.eq(SS("{\"message\":\"ok\"}")))
-        return err(2, "SSE 分块没拼出正确的参数");
-}
-
-test "非 SSE 回复仍可解析" {
-    static u8 buf[65536];
-    Arena a = arena_make(buf, sizeof buf);
-    char content[1024] = { 0 };
-    LcToolCall call = { 0 };
-    Str body = SS("{\"choices\":[{\"message\":{\"content\":"
-                  "\"{\\\"tool\\\":\\\"done\\\",\\\"args\\\":"
-                  "\\\"{}\\\"}\"}}]}");
-
-    try lcllm_reply_content(&a, body, content, (int)sizeof content);
-    try lcllm_parse_reply(&a, str(content), &call);
-    if (!call.name.eq(SS("done")))
-        return err(1, "非 SSE 回复解析错了工具名");
-    if (!call.args.eq(SS("{}")))
-        return err(2, "非 SSE 回复解析错了参数");
 }
 
 test "提示词包含最近工具观察" {

@@ -29,7 +29,7 @@ build:
 test:
 	$(C6C) test
 	@for f in src/lc/verify.c6 src/lc/state.c6 src/lc/monitor.c6 \
-	         src/lc/session.c6 src/lc/term.c6 \
+	         src/lc/llm_reply.c6 src/lc/session.c6 src/lc/term.c6 \
 	         src/lc/tui/text.c6 src/lc/tui/frame.c6 \
 	         src/lc/tui/keys.c6 src/lc/tui/edit.c6 \
 	         src/lc/tui/model.c6 src/lc/tui/view.c6 \
@@ -39,7 +39,7 @@ test:
 	done
 
 # TUI 端到端：伪终端里跑真二进制。agent / llm 的 test 块会被 512 上限
-# 截掉（导入的 std 测试太多），所以协作层用这条覆盖。
+# 截掉（导入的 std 测试太多）；llm_reply 单独跑，协作层用这条覆盖。
 test-e2e: build
 	python3 tests/tui_pty.py
 

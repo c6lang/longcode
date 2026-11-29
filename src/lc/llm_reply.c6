@@ -1,0 +1,358 @@
+/* lc/llm_reply —— 把模型回复归一成 {tool,args}。
+ *
+ * 支持三种形状：text 里的 JSON 对象、原生 tool_calls、SSE 分块。
+ * 单独成模块是为了让这些解析逻辑在 c6c 的 512 个 test 块上限之内
+ * 真正跑起来；lc.llm 负责 HTTP 与 mock。
+ */
+module lc.llm_reply;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+import std.data.json;
+
+enum Error {
+    LLLM_EDONE = 1,
+    LLLM_ENET = 2,
+    LLLM_EARGS = 3,
+    LLLM_ETLS = 4,
+    LLLM_EPROTO = 5,
+    LLLM_EHTTP = 6,
+};
+
+struct LcToolCall {
+    Str name;
+    Str args;
+};
+
+static Str!error lcllm_dup(Arena *a, Str src)
+{
+    char *p = try a->alloc_str(src.s.len);
+    Str out = { { p, src.s.len } };
+
+    memcpy(p, src.s.data, (usize)src.s.len);
+    return out;
+}
+
+/* 模型回复的内容字段：允许 ```json 围栏，解析成工具调用。 */
+int!error lcllm_parse_reply(Arena *a, Str content, LcToolCall *out)
+{
+    int start = 0;
+    int end = content.s.len;
+    Json doc = { 0 };
+    Json *tool = 0;
+    Json *args = 0;
+
+    if (a == 0)
+        return err(LLLM_EARGS, "解析模型回复需要 Arena");
+    while (start < end && (content.s.data[start] == ' '
+                           || content.s.data[start] == '\n'
+                           || content.s.data[start] == '\r'
+                           || content.s.data[start] == '\t'))
+        start++;
+    if (end - start >= 3 && content.s.data[start] == '`') {
+        while (start < end && content.s.data[start] != '\n')
+            start++;
+        if (start < end)
+            start++;
+    }
+    while (end > start && (content.s.data[end - 1] == ' '
+                           || content.s.data[end - 1] == '\n'
+                           || content.s.data[end - 1] == '\r'
+                           || content.s.data[end - 1] == '\t'))
+        end--;
+    if (end - start >= 3 && content.s.data[end - 1] == '`') {
+        while (end > start && content.s.data[end - 1] == '`')
+            end--;
+        while (end > start && content.s.data[end - 1] == '\n')
+            end--;
+    }
+    doc = try a->json_parse((Str){ { content.s.data + start, end - start } });
+    tool = doc.get("tool");
+    if (tool == 0)
+        tool = doc.get("name");
+    args = doc.get("args");
+    if (tool == 0 || tool->kind != JSTR || args == 0)
+        return err(LLLM_EPROTO, "模型回复缺 tool/args");
+    out->name = try lcllm_dup(a, tool->s);
+    if (args->kind == JSTR)
+        out->args = try lcllm_dup(a, args->s);
+    else
+        return err(LLLM_EPROTO, "args 必须是 JSON 字符串");
+    return 0;
+}
+
+/* 归一成现有文本协议；JSON 对象的参数用 std.data.json 写回字符串。 */
+Str!error lcllm_make_call(Str tool, Str args, char *out, int cap)
+{
+    char etool[512] = { 0 };
+    char eargs[8192] = { 0 };
+
+    if (out == 0 || cap < 32 || tool.s.len == 0 || args.s.len == 0)
+        return err(LLLM_EPROTO, "原生调用缺工具名或参数");
+    if (json_escape(tool, etool, (int)sizeof etool) < 0)
+        return err(LLLM_EPROTO, "工具名转义失败");
+    if (json_escape(args, eargs, (int)sizeof eargs) < 0)
+        return err(LLLM_EPROTO, "参数转义失败");
+    if (snprintf(out, (size_t)cap, "{\"tool\":\"%s\",\"args\":\"%s\"}",
+                 etool, eargs) >= cap)
+        return err(LLLM_EPROTO, "原生调用超出缓冲");
+    return str(out);
+}
+
+/* 供应商可能直接给工具名，也可能给通用包装 longcode_tool。 */
+Str!error lcllm_native_call(Arena *a, Str fname, Str arguments,
+                            char *out, int cap)
+{
+    Json doc = { 0 };
+    Json *nested = 0;
+    Str tool = fname;
+    Str args = arguments;
+    char argbuf[4096] = { 0 };
+    int n = 0;
+
+    if (fname.eq(SS("longcode_tool"))) {
+        doc = a->json_parse(arguments) catch e {
+            (void)e;
+            goto make_call;
+        };
+        tool = doc.get_str("tool", "");
+        nested = doc.get("args");
+        if (nested != 0 && nested->kind == JOBJ) {
+            n = nested->write(argbuf, (int)sizeof argbuf);
+            if (n <= 0)
+                return err(LLLM_EPROTO, "参数对象写出失败");
+            args = str(argbuf);
+        } else if (nested != 0 && nested->kind == JSTR) {
+            args = nested->s;
+        }
+    }
+make_call:
+    return try lcllm_make_call(tool, args, out, cap);
+}
+
+/* SSE: 每个 data 事件是一行 JSON；content 与 tool_calls 都要聚合。 */
+int!error lcllm_sse_content(Arena *a, Str raw, char *out, int cap)
+{
+    Str src = { 0 };
+    char tcname[512] = { 0 };
+    char tcargs[8192] = { 0 };
+    Str made = { 0 };
+    int used = 0;
+    int nlen = 0;
+    int alen = 0;
+
+    if (a == 0 || out == 0 || cap < 2)
+        return err(LLLM_EARGS, "SSE 输出缓冲为空");
+    out[0] = 0;
+    src = raw;
+    foreach (Str line = (&src)->lines()) {
+        Str data = { 0 };
+        Json doc = { 0 };
+        Json *choices = 0;
+        Json *first = 0;
+        Json *delta = 0;
+        Json *tcs = 0;
+        Json *tc = 0;
+        Json *fn = 0;
+        Str piece = { 0 };
+
+        if (!line.starts_with(S("data:")))
+            continue;
+        data = (Str){ (char[:]){ line.s.data + 5, line.s.len - 5 } };
+        data = (&data)->trim_left();
+        if (data.eq(SS("[DONE]")))
+            break;
+        doc = try a->json_parse(data);
+        choices = doc.get("choices");
+        first = choices != 0 ? choices->at(0) : 0;
+        delta = first != 0 ? first->get("delta") : 0;
+        tcs = delta != 0 ? delta->get("tool_calls") : 0;
+        tc = tcs != 0 ? tcs->at(0) : 0;
+        fn = tc != 0 ? tc->get("function") : 0;
+        if (fn != 0) {
+            piece = fn->get_str("name", "");
+            if (nlen + piece.s.len >= (int)sizeof tcname)
+                return err(LLLM_EPROTO, "SSE 工具名超出缓冲");
+            memcpy(tcname + nlen, piece.s.data, (usize)piece.s.len);
+            nlen += piece.s.len;
+            tcname[nlen] = 0;
+            piece = fn->get_str("arguments", "");
+            if (alen + piece.s.len >= (int)sizeof tcargs)
+                return err(LLLM_EPROTO, "SSE 参数超出缓冲");
+            memcpy(tcargs + alen, piece.s.data, (usize)piece.s.len);
+            alen += piece.s.len;
+            tcargs[alen] = 0;
+        }
+        piece = delta != 0 ? delta->get_str("content", "") : SS("");
+        if (piece.s.len + used >= cap)
+            return err(LLLM_EPROTO, "SSE content 超出缓冲");
+        memcpy(out + used, piece.s.data, (usize)piece.s.len);
+        used += piece.s.len;
+        out[used] = 0;
+    }
+    if (used > 0)
+        return used;
+    if (alen > 0) {
+        made = try lcllm_native_call(a, str(tcname), str(tcargs), out, cap);
+        return made.s.len;
+    }
+    return err(LLLM_EPROTO, "SSE 没有 content 或函数调用");
+}
+
+/* 普通 JSON 与 SSE 都归一到同一段工具调用 JSON。 */
+Str!error lcllm_reply_content(Arena *a, Str body, char *out, int cap)
+{
+    Str b = { 0 };
+    Json doc = { 0 };
+    Json *choices = 0;
+    Json *first = 0;
+    Json *msg = 0;
+    Json *tcs = 0;
+    Json *tc = 0;
+    Json *fn = 0;
+    Json *argj = 0;
+    Str content = { 0 };
+    Str made = { 0 };
+    Str arguments = { 0 };
+    char argbuf[4096] = { 0 };
+    int n = 0;
+
+    if (a == 0 || out == 0 || cap < 2)
+        return err(LLLM_EARGS, "回复缓冲为空");
+    b = body.trim_left();
+    if (b.starts_with(S("data:"))) {
+        try lcllm_sse_content(a, body, out, cap);
+        return str(out);
+    }
+    doc = try a->json_parse(body);
+    choices = doc.get("choices");
+    first = choices != 0 ? choices->at(0) : 0;
+    msg = first != 0 ? first->get("message") : 0;
+    if (msg == 0)
+        return err(LLLM_EPROTO, "回复缺 choices[0].message");
+    tcs = msg->get("tool_calls");
+    tc = tcs != 0 ? tcs->at(0) : 0;
+    fn = tc != 0 ? tc->get("function") : 0;
+    argj = fn != 0 ? fn->get("arguments") : 0;
+    if (fn != 0 && argj != 0) {
+        if (argj->kind == JSTR)
+            arguments = argj->s;
+        else {
+            n = argj->write(argbuf, (int)sizeof argbuf);
+            if (n <= 0)
+                return err(LLLM_EPROTO, "参数对象写出失败");
+            arguments = str(argbuf);
+        }
+        made = try lcllm_native_call(a, fn->get_str("name", ""),
+                                     arguments, out, cap);
+        return made.s.len;
+    }
+    content = msg->get_str("content", "");
+    if (content.s.len == 0 || content.s.len >= cap)
+        return err(LLLM_EPROTO, "回复 content 为空或超出缓冲");
+    memcpy(out, content.s.data, (usize)content.s.len);
+    out[content.s.len] = 0;
+    return str(out);
+}
+
+test "解析模型回复里的工具调用" {
+    static u8 buf[4096];
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolCall call = { 0 };
+
+    try lcllm_parse_reply(&a, SS("```json\n"
+                                 "{\"tool\":\"done\",\"args\":\"{}\"}"
+                                 "\n```"), &call);
+    if (!call.name.eq(SS("done")) || !call.args.eq(SS("{}")))
+        return err(1, "围栏 JSON 解析错了");
+}
+
+test "SSE 分块拼出工具调用" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char p1[256] = { 0 };
+    char p2[256] = { 0 };
+    char e1[512] = { 0 };
+    char e2[512] = { 0 };
+    char raw[1200] = { 0 };
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str part1 = SS("{\"tool\":\"monitor_msg\",");
+    Str part2 = SS("\"args\":\"{\\\"message\\\":\\\"ok\\\"}\"}");
+
+    json_escape(part1, p1, (int)sizeof p1);
+    json_escape(part2, p2, (int)sizeof p2);
+    snprintf(e1, sizeof e1,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
+             p1);
+    snprintf(e2, sizeof e2,
+             "data: {\"choices\":[{\"delta\":{\"content\":\"%s\"}}]}\n",
+             p2);
+    snprintf(raw, sizeof raw, "%s%sdata: [DONE]\n", e1, e2);
+    try lcllm_sse_content(&a, str(raw), content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("monitor_msg")))
+        return err(1, "SSE 分块没拼出正确的工具名");
+    if (!call.args.eq(SS("{\"message\":\"ok\"}")))
+        return err(2, "SSE 分块没拼出正确的参数");
+}
+
+test "非 SSE 回复仍可解析" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str body = SS("{\"choices\":[{\"message\":{\"content\":"
+                  "\"{\\\"tool\\\":\\\"done\\\",\\\"args\\\":"
+                  "\\\"{}\\\"}\"}}]}");
+
+    try lcllm_reply_content(&a, body, content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("done")))
+        return err(1, "非 SSE 回复解析错了工具名");
+    if (!call.args.eq(SS("{}")))
+        return err(2, "非 SSE 回复解析错了参数");
+}
+
+test "普通 JSON 的原生函数调用" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str body = SS("{\"choices\":[{\"message\":{\"tool_calls\":[{"
+                  "\"function\":{\"name\":\"write_file\","
+                  "\"arguments\":{\"path\":\"a.txt\","
+                  "\"text\":\"ok\"}}}]}}]}");
+
+    try lcllm_reply_content(&a, body, content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("write_file")))
+        return err(1, "原生调用没解析出工具名");
+    if (!call.args.eq(SS("{\"path\":\"a.txt\",\"text\":\"ok\"}")))
+        return err(2, "原生调用没解析出参数对象");
+}
+
+test "SSE 分块的原生函数调用" {
+    static u8 buf[65536];
+    Arena a = arena_make(buf, sizeof buf);
+    char content[1024] = { 0 };
+    LcToolCall call = { 0 };
+    Str raw = SS("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{"
+                 "\"function\":{\"name\":\"write_file\"}}]}}]}\n"
+                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{"
+                 "\"function\":{\"arguments\":\"{\\\"path\\\":"
+                 "\\\"b.txt\\\"}\"}}]}}]}\n"
+                 "data: [DONE]\n");
+
+    try lcllm_sse_content(&a, raw, content, (int)sizeof content);
+    try lcllm_parse_reply(&a, str(content), &call);
+    if (!call.name.eq(SS("write_file")))
+        return err(1, "SSE 原生调用没解析出工具名");
+    if (!call.args.eq(SS("{\"path\":\"b.txt\"}")))
+        return err(2, "SSE 原生调用没解析出参数");
+}
