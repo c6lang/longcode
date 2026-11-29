@@ -1,0 +1,66 @@
+/* lc/cfg —— longcode 的运行配置。
+ *
+ * 第一版只认环境变量与命令行；配置文件（longcode.yaml）在下一版接进来。
+ * 字符串一律是借来的视图（argv / getenv），本层不拥有、不释放。
+ */
+module lc.cfg;
+
+#include <stdlib.h>
+
+import std.core.types;
+
+/* 默认值集中在这里，测试只断言这一处。 */
+#define LCFG_DEFAULT_BASE_URL "http://127.0.0.1:11434/v1"
+#define LCFG_DEFAULT_MODEL    "mock"
+#define LCFG_DEFAULT_MAX_STEPS 64
+
+struct LcConfig {
+    char *workspace;   /* 工作区根；默认 "." */
+    char *task;        /* 需求原文；可空 */
+    char *base_url;    /* OpenAI 兼容端点 */
+    char *api_key;     /* 凭据；可空（mock 模式不需要） */
+    char *model;       /* 模型名；mock 模式下是 "mock" */
+    int max_steps;     /* 自主循环最多几步 */
+    int headless;      /* 1 = 非交互 */
+    int allow_shell;   /* 1 = 允许跑 shell 工具 */
+};
+
+/* 取环境变量；空串按「没设」处理，返回 fallback。 */
+static char *env_or(char *name, char *fallback)
+{
+    char *v = getenv(name);
+
+    if (v == 0 || v[0] == 0)
+        return fallback;
+    return v;
+}
+
+void lcfg_defaults(LcConfig *c)
+{
+    c->workspace = ".";
+    c->task = 0;
+    c->base_url = LCFG_DEFAULT_BASE_URL;
+    c->api_key = "";
+    c->model = LCFG_DEFAULT_MODEL;
+    c->max_steps = LCFG_DEFAULT_MAX_STEPS;
+    c->headless = 0;
+    c->allow_shell = 1;
+}
+
+/* env 覆盖默认值。优先级：CLI > env > 默认。CLI 在 lcli_parse 里最后盖。 */
+void lcfg_from_env(LcConfig *c)
+{
+    c->workspace = env_or("LONGCODE_WORKSPACE", c->workspace);
+    c->base_url = env_or("LONGCODE_BASE_URL", c->base_url);
+    c->api_key = env_or("LONGCODE_API_KEY", c->api_key);
+    c->model = env_or("LONGCODE_MODEL", c->model);
+}
+
+/* 供测试直接构造一份「指向字面量」的配置，不读环境。 */
+LcConfig lcfg_literal(void)
+{
+    LcConfig c = { 0 };
+
+    lcfg_defaults(&c);
+    return c;
+}

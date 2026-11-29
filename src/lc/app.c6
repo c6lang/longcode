@@ -1,0 +1,28 @@
+/* lc/app —— longcode 的应用外壳。
+ *
+ * 只做分派：把运行形态交给 lc.cli 的三个入口。真正的自主循环在
+ * lc.agent，控制台在 lc.tui；本文件不持有任何状态。
+ */
+module lc.app;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/mode.h"
+
+import lc.cfg;
+import lc.cli;
+
+int run(int mode, char *task)
+{
+    LcConfig cfg = { 0 };
+    int rc = lcli_parse(&cfg, mode, task);
+
+    if (rc != 0)
+        return rc;
+    if (mode == LC_MODE_DEMO)
+        return lcli_demo(&cfg);
+    if (mode == LC_MODE_HEADLESS)
+        return lcli_headless(&cfg);
+    return lcli_tui(&cfg);
+}

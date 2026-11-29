@@ -1,0 +1,60 @@
+/* lc/cli —— argv/env 到 LcConfig 的解析，以及三种运行形态的分派。
+ *
+ * headless / demo / tui 的具体实现在后面的模块里；本文件只保证
+ * 参数解析与错误信息是稳定的，测试从这里进。
+ */
+module lc.cli;
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "lc/mode.h"
+
+import std.core.types;
+import lc.cfg;
+
+int lcli_parse(LcConfig *c, int mode, char *task)
+{
+    lcfg_defaults(c);
+    lcfg_from_env(c);
+    c->headless = (mode == LC_MODE_HEADLESS);
+    if (task != 0)
+        c->task = task;
+    return 0;
+}
+
+int lcli_usage(void)
+{
+    fprintf(stderr, "用法: longcode [--headless|--demo] \"需求\"\n");
+    fprintf(stderr, "  --headless  非交互跑一次任务（CI/测试）\n");
+    fprintf(stderr, "  --demo      打印工具与配置，不联网\n");
+    return 2;
+}
+
+int lcli_demo(LcConfig *c)
+{
+    printf("longcode 0.1.0\n");
+    printf("workspace = %s\n", c->workspace);
+    printf("base_url  = %s\n", c->base_url);
+    printf("model     = %s\n", c->model);
+    printf("max_steps = %d\n", c->max_steps);
+    return 0;
+}
+
+int lcli_headless(LcConfig *c)
+{
+    if (c->task == 0) {
+        fprintf(stderr, "longcode: --headless 需要一条需求\n");
+        return lcli_usage();
+    }
+    printf("longcode: headless 尚未接通（task = %s）\n", c->task);
+    return 3;
+}
+
+int lcli_tui(LcConfig *c)
+{
+    printf("longcode: TUI 尚未接通（按 ctrl-c 退出）\n");
+    (void)c;
+    return 3;
+}

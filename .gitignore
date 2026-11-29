@@ -1,0 +1,7 @@
+build/
+pkg/
+out/
+dist/
+*.o
+*.merged.*.c6
+.c6c.lock

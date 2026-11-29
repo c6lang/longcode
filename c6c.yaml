@@ -1,0 +1,14 @@
+name: longcode
+version: 0.1.0
+kind: app
+out: build/longcode
+sources:
+  - src/main.c6
+  - src/lc/app.c6
+  - src/lc/cfg.c6
+  - src/lc/cli.c6
+include:
+  - src
+  # c6 标准库按模块路径 std/... 查找；构建机需要 c6 源码树。
+  # 换成安装版 c6c 时，这一行改成 <prefix>/lib/c6（或把 C6_ROOT 指到安装树）。
+  - /home/winger/c6
