@@ -27,6 +27,7 @@ import lc.tools.fs;
 enum Error {
     LCS_EREAD = 1,
     LCS_ENOMEM = 2,
+    LCS_ECALL = 3,
 };
 
 #define LCS_MAX_DEPTH 24
@@ -43,17 +44,17 @@ struct LcsOut {
     int max;
 };
 
-static int lcs_out_init(LcsOut *o, Arena *a, int max)
+static int!error lcs_out_init(LcsOut *o, Arena *a, int max)
 {
     int cap = a->room() - 1024;
 
     if (cap > 65536)
         cap = 65536;
     if (cap <= 0)
-        return -1;
+        return err(LCS_ENOMEM, "Arena 放不下输出区");
     o->buf = a->alloc_str(cap);
     if (o->buf == 0)
-        return -1;
+        return err(LCS_ENOMEM, "Arena 放不下输出区");
     o->a = a;
     o->cap = cap;
     o->len = 0;
@@ -203,7 +204,7 @@ Str schema(LcsGlobTool *self)
               "\"root\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcsGlobTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcsGlobTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str pat = { 0 };
@@ -212,21 +213,18 @@ int invoke(LcsGlobTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCS_ECALL, "参数不是合法 JSON");
     };
     pat = doc.get_str("pattern", "*");
     root = doc.get_str("root", ".");
     if (pat.s.len == 0 || !lcfs_path_ok(root)) {
-        lct_fail(out, SS("pattern 为空或 root 不合法"));
-        return -1;
+        return err(LCS_ECALL, "pattern 为空或 root 不合法");
     }
     if (lcs_out_init(&o, a, 500) != 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCS_ECALL, "Arena 放不下结果");
     }
     lcs_walk_glob(&o, root, pat, 0);
     out->ok = 1;
@@ -385,7 +383,7 @@ Str schema(LcsGrepTool *self)
               "\"root\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcsGrepTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcsGrepTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str pat = { 0 };
@@ -396,27 +394,23 @@ int invoke(LcsGrepTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCS_ECALL, "参数不是合法 JSON");
     };
     pat = doc.get_str("pattern", "");
     glob = doc.get_str("glob", "*");
     root = doc.get_str("root", ".");
     if (pat.s.len == 0 || !lcfs_path_ok(root)) {
-        lct_fail(out, SS("pattern 为空或 root 不合法"));
-        return -1;
+        return err(LCS_ECALL, "pattern 为空或 root 不合法");
     }
     re = re_compile(pat.s);
     if (re.err_code != 0) {
-        lct_fail(out, str(re_error(re.err_code)));
-        return -1;
+        return err(LCS_ECALL, str(re_error(re.err_code)));
     }
     if (lcs_out_init(&o, a, 200) != 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCS_ECALL, "Arena 放不下结果");
     }
     lcs_walk_grep(&o, root, glob, &re, 0);
     out->ok = 1;
@@ -465,14 +459,16 @@ test "glob 只匹配 basename，grep 带行号" {
     try lcsearch_add_tools(&reg);
     if (lcreg_count(&reg) != 2)
         return err(1, "搜索工具数量不对");
-    if (lcreg_invoke(&reg, SS("glob"), &a, &ga, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("glob"), &a, &ga, &r);
+    if (!r.ok)
         return err(2, "glob 调用失败");
     if (!r.body.contains(SS("lc-glob-a.c6")))
         return err(3, "glob 没找到 a");
     if (r.body.contains(SS("lc-glob-b.txt")))
         return err(4, "glob 匹配了不该匹配的 b");
     a.reset();
-    if (lcreg_invoke(&reg, SS("grep"), &a, &gr, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("grep"), &a, &gr, &r);
+    if (!r.ok)
         return err(5, "grep 调用失败");
     if (!r.body.contains(SS("lc-grep-test.txt:2: beta gamma")))
         return err(6, "grep 输出没有行号或内容");

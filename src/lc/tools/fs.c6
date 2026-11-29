@@ -27,6 +27,8 @@ enum Error {
     LCFS_EREAD = 3,
     LCFS_ENOMEM = 4,
     LCFS_EWRITE = 5,
+    LCFS_EAMBIG = 6,
+    LCFS_ECALL = 7,
 };
 
 /* ---- 共用小工具 ---- */
@@ -105,7 +107,7 @@ Str schema(LcReadTool *self)
               "\"properties\":{\"path\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcReadTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcReadTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str path = { 0 };
@@ -118,35 +120,29 @@ int invoke(LcReadTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCFS_ECALL, "参数不是合法 JSON");
     };
     path = doc.get_str("path", "");
     if (!lcfs_path_ok(path)) {
-        lct_fail(out, SS("路径必须是工作区内的相对路径"));
-        return -1;
+        return err(LCFS_ECALL, "路径必须是工作区内的相对路径");
     }
     z = lct_arena_cstr(a, path);
     if (z == 0) {
-        lct_fail(out, SS("Arena 放不下路径"));
-        return -1;
+        return err(LCFS_ECALL, "Arena 放不下路径");
     }
     f = fopen(z, "rb");
     if (f == 0) {
-        lct_fail(out, SS("打开文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "打开文件失败");
     }
     defer fclose(f);
     if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0) {
-        lct_fail(out, SS("定位文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "定位文件失败");
     }
     if (fseek(f, 0, SEEK_SET) != 0) {
-        lct_fail(out, SS("回到文件头失败"));
-        return -1;
+        return err(LCFS_ECALL, "回到文件头失败");
     }
     room = a->room() - 64;
     if (room < 0)
@@ -155,8 +151,7 @@ int invoke(LcReadTool *self, Arena *a, Str *args, LcToolResult *out)
         sz = (long)room;
     buf = a->alloc_str((int)sz);
     if (buf == 0) {
-        lct_fail(out, SS("Arena 放不下文件内容"));
-        return -1;
+        return err(LCFS_ECALL, "Arena 放不下文件内容");
     }
     got = fread(buf, 1, (usize)sz, f);
     buf[got] = 0;
@@ -193,7 +188,7 @@ Str schema(LcWriteTool *self)
               "\"content\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcWriteTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcWriteTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str path = { 0 };
@@ -204,33 +199,28 @@ int invoke(LcWriteTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCFS_ECALL, "参数不是合法 JSON");
     };
     path = doc.get_str("path", "");
     content = doc.get_str("content", "");
     if (!lcfs_path_ok(path)) {
-        lct_fail(out, SS("路径必须是工作区内的相对路径"));
-        return -1;
+        return err(LCFS_ECALL, "路径必须是工作区内的相对路径");
     }
     z = lct_arena_cstr(a, path);
     if (z == 0) {
-        lct_fail(out, SS("Arena 放不下路径"));
-        return -1;
+        return err(LCFS_ECALL, "Arena 放不下路径");
     }
     f = fopen(z, "wb");
     if (f == 0) {
-        lct_fail(out, SS("打开文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "打开文件失败");
     }
     defer fclose(f);
     n = fwrite(content.s.data, 1, (usize)content.s.len, f);
     if (n != (usize)content.s.len) {
-        lct_fail(out, SS("写入不完整"));
-        return -1;
+        return err(LCFS_ECALL, "写入不完整");
     }
     out->ok = 1;
     out->summary = lct_arena_str(a, str(f"写入 {path.s}（{n} 字节）"));
@@ -266,7 +256,7 @@ Str schema(LcEditTool *self)
               "\"new\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str path = { 0 };
@@ -287,40 +277,34 @@ int invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCFS_ECALL, "参数不是合法 JSON");
     };
     path = doc.get_str("path", "");
     olds = doc.get_str("old", "");
     news = doc.get_str("new", "");
     if (!lcfs_path_ok(path) || olds.s.len == 0) {
-        lct_fail(out, SS("路径不合法或 old 为空"));
-        return -1;
+        return err(LCFS_ECALL, "路径不合法或 old 为空");
     }
     z = lct_arena_cstr(a, path);
     oldz = lct_arena_cstr(a, olds);
     newz = lct_arena_cstr(a, news);
     if (z == 0 || oldz == 0 || newz == 0) {
-        lct_fail(out, SS("Arena 放不下参数"));
-        return -1;
+        return err(LCFS_ECALL, "Arena 放不下参数");
     }
     lcfs_slurp(z, &buf, &len) catch e {
         (void)e;
-        lct_fail(out, SS("读取文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "读取文件失败");
     };
     defer dealloc(buf);
     hit = strstr(buf, oldz);
     if (hit == 0) {
-        lct_fail(out, SS("文件里找不到 old 串"));
-        return -1;
+        return err(LCFS_ECALL, "文件里找不到 old 串");
     }
     if (strstr(hit + 1, oldz) != 0) {
-        lct_fail(out, SS("old 串不唯一，拒绝猜"));
-        return -1;
+        return err(LCFS_ECALL, "old 串不唯一，拒绝猜");
     }
     olen = (int)strlen(oldz);
     nlen = (int)strlen(newz);
@@ -328,8 +312,7 @@ int invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
     nlen_total = len - olen + nlen;
     nb = (char *)alloc_new(nlen_total + 1);
     if (nb == 0) {
-        lct_fail(out, SS("内存不足"));
-        return -1;
+        return err(LCFS_ECALL, "内存不足");
     }
     defer dealloc(nb);
     if (pos > 0)
@@ -341,13 +324,11 @@ int invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
     nb[nlen_total] = 0;
     f = fopen(z, "wb");
     if (f == 0) {
-        lct_fail(out, SS("打开文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "打开文件失败");
     }
     defer fclose(f);
     if (fwrite(nb, 1, (usize)nlen_total, f) != (usize)nlen_total) {
-        lct_fail(out, SS("写入不完整"));
-        return -1;
+        return err(LCFS_ECALL, "写入不完整");
     }
     out->ok = 1;
     out->summary = lct_arena_str(a, str(f"编辑 {path.s}（偏移 {pos}）"));
@@ -357,9 +338,9 @@ int invoke(LcEditTool *self, Arena *a, Str *args, LcToolResult *out)
 }
 
 /* 在 cur 里把唯一 old 换成 new；成功写 *out（alloc_new），返回 1。
- * 找不到返回 0，不唯一返回 -1，内存不足返回 -2。 */
-static int lcfs_replace_once(char *cur, int len, char *oldz, char *newz,
-                             char **out, int *outlen)
+ * 找不到返回 0；不唯一、内存不足走 T!error。 */
+static int!error lcfs_replace_once(char *cur, int len, char *oldz, char *newz,
+                                   char **out, int *outlen)
 {
     char *hit = strstr(cur, oldz);
     int olen = 0;
@@ -371,14 +352,14 @@ static int lcfs_replace_once(char *cur, int len, char *oldz, char *newz,
     if (hit == 0)
         return 0;
     if (strstr(hit + 1, oldz) != 0)
-        return -1;
+        return err(LCFS_EAMBIG, "old 串不唯一");
     olen = (int)strlen(oldz);
     nlen = (int)strlen(newz);
     pos = (int)(hit - cur);
     total = len - olen + nlen;
     nb = (char *)alloc_new(total + 1);
     if (nb == 0)
-        return -2;
+        return err(LCFS_ENOMEM, "内存不足");
     if (pos > 0)
         memcpy(nb, cur, (usize)pos);
     if (nlen > 0)
@@ -419,7 +400,7 @@ Str schema(LcPatchTool *self)
               "\"new\":{\"type\":\"string\"}}}}}}");
 }
 
-int invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Json *edits = 0;
@@ -432,27 +413,23 @@ int invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCFS_ECALL, "参数不是合法 JSON");
     };
     path = doc.get_str("path", "");
     edits = doc.get("edits");
     if (!lcfs_path_ok(path) || edits == 0 || edits->count() <= 0) {
-        lct_fail(out, SS("path 不合法或 edits 为空"));
-        return -1;
+        return err(LCFS_ECALL, "path 不合法或 edits 为空");
     }
     z = lct_arena_cstr(a, path);
     if (z == 0) {
-        lct_fail(out, SS("Arena 放不下路径"));
-        return -1;
+        return err(LCFS_ECALL, "Arena 放不下路径");
     }
     lcfs_slurp(z, &cur, &len) catch e {
         (void)e;
-        lct_fail(out, SS("读取文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "读取文件失败");
     };
     for (i = 0; i < edits->count(); i++) {
         Json *e = edits->at(i);
@@ -466,8 +443,7 @@ int invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
 
         if (e == 0) {
             dealloc(cur);
-            lct_fail(out, SS("edits 里有非对象项"));
-            return -1;
+            return err(LCFS_ECALL, "edits 里有非对象项");
         }
         olds = e->get_str("old", "");
         news = e->get_str("new", "");
@@ -475,21 +451,16 @@ int invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
         newz = lct_arena_cstr(a, news);
         if (oldz == 0 || newz == 0 || olds.s.len == 0) {
             dealloc(cur);
-            lct_fail(out, SS("edits 里有空 old 或 Arena 不足"));
-            return -1;
+            return err(LCFS_ECALL, "edits 里有空 old 或 Arena 不足");
         }
-        st = lcfs_replace_once(cur, len, oldz, newz, &next, &nlen);
+        st = lcfs_replace_once(cur, len, oldz, newz, &next, &nlen) catch e {
+            dealloc(cur);
+            return err(LCFS_ECALL, lct_arena_str(a, e.msg));
+        };
         if (st != 1) {
             dealloc(cur);
-            if (st == 0)
-                lct_fail(out, lct_arena_str(a,
-                                           str(f"第 {i + 1} 条 old 找不到")));
-            else if (st == -1)
-                lct_fail(out, lct_arena_str(a,
-                                           str(f"第 {i + 1} 条 old 不唯一")));
-            else
-                lct_fail(out, SS("内存不足"));
-            return -1;
+            return err(LCFS_ECALL, lct_arena_str(a,
+                                       str(f"第 {i + 1} 条 old 找不到")));
         }
         dealloc(cur);
         cur = next;
@@ -498,14 +469,12 @@ int invoke(LcPatchTool *self, Arena *a, Str *args, LcToolResult *out)
     f = fopen(z, "wb");
     if (f == 0) {
         dealloc(cur);
-        lct_fail(out, SS("打开文件失败"));
-        return -1;
+        return err(LCFS_ECALL, "打开文件失败");
     }
     defer fclose(f);
     if (fwrite(cur, 1, (usize)len, f) != (usize)len) {
         dealloc(cur);
-        lct_fail(out, SS("写入不完整"));
-        return -1;
+        return err(LCFS_ECALL, "写入不完整");
     }
     dealloc(cur);
     out->ok = 1;
@@ -546,18 +515,22 @@ test "写-读-编辑闭环" {
     try lcfs_add_tools(&reg);
     if (lcreg_count(&reg) != 4)
         return err(1, "工具数量不对");
-    if (lcreg_invoke(&reg, SS("write_file"), &a, &w, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("write_file"), &a, &w, &r);
+    if (!r.ok)
         return err(2, "写文件失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r);
+    if (!r.ok)
         return err(3, "读文件失败");
     if (!r.body.eq(SS("alpha\nbeta\n")))
         return err(4, "读回内容不对");
     a.reset();
-    if (lcreg_invoke(&reg, SS("edit_file"), &a, &ed, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("edit_file"), &a, &ed, &r);
+    if (!r.ok)
         return err(5, "编辑失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r);
+    if (!r.ok)
         return err(6, "编辑后读文件失败");
     if (!r.body.eq(SS("alpha\ngamma\n")))
         return err(7, "编辑结果不对");
@@ -575,13 +548,11 @@ test "不唯一与路径穿越都拒绝" {
     Str bad = SS("{\"path\":\"../etc/passwd\"}");
 
     try lcfs_add_tools(&reg);
-    lcreg_invoke(&reg, SS("write_file"), &a, &w, &r);
+    try lcreg_invoke(&reg, SS("write_file"), &a, &w, &r);
     a.reset();
-    if (lcreg_invoke(&reg, SS("edit_file"), &a, &ed, &r) != -1 || r.ok)
-        return err(1, "不唯一的 old 没有被拒绝");
+    try lct_invoke_should_fail(&reg, SS("edit_file"), &a, &ed);
     a.reset();
-    if (lcreg_invoke(&reg, SS("read_file"), &a, &bad, &r) != -1 || r.ok)
-        return err(2, "路径穿越没有被拒绝");
+    try lct_invoke_should_fail(&reg, SS("read_file"), &a, &bad);
     remove("lc-fs-test2.txt");
 }
 
@@ -603,21 +574,24 @@ test "apply_patch 全中才写" {
     try lcfs_add_tools(&reg);
     if (lcreg_count(&reg) != 4)
         return err(1, "工具数量不对");
-    if (lcreg_invoke(&reg, SS("write_file"), &a, &w, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("write_file"), &a, &w, &r);
+    if (!r.ok)
         return err(2, "写文件失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("apply_patch"), &a, &pa, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("apply_patch"), &a, &pa, &r);
+    if (!r.ok)
         return err(3, "patch 失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r);
+    if (!r.ok)
         return err(4, "读文件失败");
     if (!r.body.eq(SS("1 two 3")))
         return err(5, "patch 结果不对");
     a.reset();
-    if (lcreg_invoke(&reg, SS("apply_patch"), &a, &bad, &r) != -1 || r.ok)
-        return err(6, "缺 old 的 patch 没有被拒绝");
+    try lct_invoke_should_fail(&reg, SS("apply_patch"), &a, &bad);
     a.reset();
-    if (lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("read_file"), &a, &rd, &r);
+    if (!r.ok)
         return err(7, "读文件失败");
     if (!r.body.eq(SS("1 two 3")))
         return err(8, "失败的 patch 改了文件");

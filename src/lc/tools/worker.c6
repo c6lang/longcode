@@ -18,6 +18,7 @@ import lc.tool;
 
 enum Error {
     LCW_ENOTFOUND = 1,
+    LCW_ECALL = 2,
 };
 
 struct LcwSpawnTool {
@@ -43,23 +44,21 @@ Str schema(LcwSpawnTool *self)
               "\"properties\":{\"task\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcwSpawnTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcwSpawnTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str task = { 0 };
     int id = 0;
 
     if (self == 0 || self->mon == 0 || a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCW_ECALL, "参数不是合法 JSON");
     };
     task = doc.get_str("task", "");
     if (task.s.len == 0) {
-        lct_fail(out, SS("task 为空"));
-        return -1;
+        return err(LCW_ECALL, "task 为空");
     }
     id = lcmon_add(self->mon, task) catch e {
         out->ok = 0;
@@ -97,7 +96,7 @@ Str schema(LcwMsgTool *self)
               "\"msg\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcwMsgTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcwMsgTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     f64 idf = 0;
@@ -105,18 +104,16 @@ int invoke(LcwMsgTool *self, Arena *a, Str *args, LcToolResult *out)
     int id = 0;
 
     if (self == 0 || self->mon == 0 || a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCW_ECALL, "参数不是合法 JSON");
     };
     idf = doc.get_num("id", -1);
     id = (int)idf;
     msg = doc.get_str("msg", "");
     if (id <= 0 || msg.s.len == 0) {
-        lct_fail(out, SS("id 或 msg 不合法"));
-        return -1;
+        return err(LCW_ECALL, "id 或 msg 不合法");
     }
     lcmon_msg(self->mon, id, msg) catch e {
         out->ok = 0;
@@ -152,7 +149,7 @@ Str schema(LcwListTool *self)
     return SS("{\"type\":\"object\"}");
 }
 
-int invoke(LcwListTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcwListTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     int cap = 0;
     char *buf = 0;
@@ -161,16 +158,14 @@ int invoke(LcwListTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)args;
     if (self == 0 || self->mon == 0 || a == 0 || out == 0)
-        return -1;
+        return 0;
     cap = a->room() - 512;
     if (cap <= 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCW_ECALL, "Arena 放不下结果");
     }
     buf = a->alloc_str(cap);
     if (buf == 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCW_ECALL, "Arena 放不下结果");
     }
     buf[0] = 0;
     for (i = 0; i < self->mon->n; i++) {
@@ -216,24 +211,22 @@ Str schema(LcwStopTool *self)
               "\"properties\":{\"id\":{\"type\":\"integer\"}}}");
 }
 
-int invoke(LcwStopTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcwStopTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     f64 idf = 0;
     int id = 0;
 
     if (self == 0 || self->mon == 0 || a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCW_ECALL, "参数不是合法 JSON");
     };
     idf = doc.get_num("id", -1);
     id = (int)idf;
     if (id <= 0) {
-        lct_fail(out, SS("id 不合法"));
-        return -1;
+        return err(LCW_ECALL, "id 不合法");
     }
     lcmon_set_state(self->mon, id, LCW_STOPPED) catch e {
         out->ok = 0;
@@ -282,20 +275,24 @@ test "spawn/list/msg/stop" {
     try lcw_add_tools(&reg, &mon);
     if (lcreg_count(&reg) != 4)
         return err(1, "worker 工具数量不对");
-    if (lcreg_invoke(&reg, SS("spawn_worker"), &a, &sp, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("spawn_worker"), &a, &sp, &r);
+    if (!r.ok)
         return err(2, "spawn 失败");
     if (!r.body.eq(SS("id=1")))
         return err(3, "spawn 没返回 id");
     a.reset();
-    if (lcreg_invoke(&reg, SS("worker_list"), &a, &li, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("worker_list"), &a, &li, &r);
+    if (!r.ok)
         return err(4, "list 失败");
     if (!r.body.contains(SS("改登录页")))
         return err(5, "list 没有任务");
     a.reset();
-    if (lcreg_invoke(&reg, SS("worker_msg"), &a, &ms, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("worker_msg"), &a, &ms, &r);
+    if (!r.ok)
         return err(6, "msg 失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("worker_stop"), &a, &st, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("worker_stop"), &a, &st, &r);
+    if (!r.ok)
         return err(7, "stop 失败");
     if (!lcmon_state_name(mon.workers[0].state).eq(SS("stopped")))
         return err(8, "状态没改成 stopped");

@@ -27,6 +27,7 @@ import lc.tools.search;
 enum Error {
     LCC_EREAD = 1,
     LCC_ENOMEM = 2,
+    LCC_ECALL = 3,
 };
 
 #define LCC_MAX_DEPTH 24
@@ -40,17 +41,17 @@ struct LccOut {
     int max;
 };
 
-static int lcc_out_init(LccOut *o, Arena *a, int max)
+static int!error lcc_out_init(LccOut *o, Arena *a, int max)
 {
     int cap = a->room() - 1024;
 
     if (cap > 131072)
         cap = 131072;
     if (cap <= 0)
-        return -1;
+        return err(LCC_ENOMEM, "Arena 放不下输出区");
     o->buf = a->alloc_str(cap);
     if (o->buf == 0)
-        return -1;
+        return err(LCC_ENOMEM, "Arena 放不下输出区");
     o->cap = cap;
     o->len = 0;
     o->count = 0;
@@ -255,7 +256,7 @@ Str schema(LccMapTool *self)
               "\"name\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LccMapTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LccMapTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str root = { 0 };
@@ -265,22 +266,19 @@ int invoke(LccMapTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCC_ECALL, "参数不是合法 JSON");
     };
     root = doc.get_str("root", ".");
     glob = doc.get_str("glob", "*.c6");
     filter = doc.get_str("name", "");
     if (!lcfs_path_ok(root)) {
-        lct_fail(out, SS("root 不合法"));
-        return -1;
+        return err(LCC_ECALL, "root 不合法");
     }
     if (lcc_out_init(&o, a, 400) != 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCC_ECALL, "Arena 放不下结果");
     }
     lcc_walk(&o, root, glob, filter, 0);
     out->ok = 1;
@@ -405,7 +403,7 @@ Str schema(LccRefsTool *self)
               "\"glob\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LccRefsTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LccRefsTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str nm = { 0 };
@@ -415,22 +413,19 @@ int invoke(LccRefsTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCC_ECALL, "参数不是合法 JSON");
     };
     nm = doc.get_str("name", "");
     root = doc.get_str("root", ".");
     glob = doc.get_str("glob", "*.c6");
     if (nm.s.len == 0 || !lcfs_path_ok(root)) {
-        lct_fail(out, SS("name 为空或 root 不合法"));
-        return -1;
+        return err(LCC_ECALL, "name 为空或 root 不合法");
     }
     if (lcc_out_init(&o, a, 200) != 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCC_ECALL, "Arena 放不下结果");
     }
     lcc_walk_refs(&o, root, glob, nm, 0);
     out->ok = 1;
@@ -477,7 +472,8 @@ test "repo_map 与 find_references" {
     try lcc_add_tools(&reg);
     if (lcreg_count(&reg) != 2)
         return err(1, "code 工具数量不对");
-    if (lcreg_invoke(&reg, SS("repo_map"), &a, &args, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("repo_map"), &a, &args, &r);
+    if (!r.ok)
         return err(2, "repo_map 调用失败");
     if (!r.body.contains(SS("module lc.code.test")))
         return err(3, "没有模块行");
@@ -486,7 +482,7 @@ test "repo_map 与 find_references" {
     if (!r.body.contains(SS("lcx_demo_fn")))
         return err(5, "没有函数");
     a.reset();
-    if (lcreg_invoke(&reg, SS("find_references"), &a, &far, &r) != 0
+    if (try lcreg_invoke(&reg, SS("find_references"), &a, &far, &r) != 0
         || !r.ok)
         return err(6, "find_references 调用失败");
     if (!r.body.contains(SS("lcx_demo_fn")))

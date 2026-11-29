@@ -26,6 +26,7 @@ enum Error {
     EFULL = 1,        /* 注册表满 */
     EDUP = 2,         /* 工具重名 */
     ENOTFOUND = 3,    /* 没注册 */
+    ECALL = 4,        /* echo 自测调用失败 */
 };
 
 /* 一次工具调用的结果。字段都是 Arena 视图，调用方负责生命周期。 */
@@ -40,7 +41,9 @@ interface LcTool {
     Str name();                              /* 稳定工具名 */
     Str summary();                           /* 给模型看的一句话 */
     Str schema();                            /* 参数 JSON Schema */
-    int invoke(Arena *a, Str *args, LcToolResult *out);
+    /* 参数/IO/解析失败走 T!error；命令退出码、done 闸门这类「领域结果」
+     * 写进 out->ok，不算异常。 */
+    int!error invoke(Arena *a, Str *args, LcToolResult *out);
 };
 
 struct LcRegistry {
@@ -80,14 +83,28 @@ int!error lcreg_add(LcRegistry *self, LcTool t)
     return 0;
 }
 
-int lcreg_invoke(LcRegistry *self, Str name, Arena *a, Str *args,
-                 LcToolResult *out)
+int!error lcreg_invoke(LcRegistry *self, Str name, Arena *a, Str *args,
+                       LcToolResult *out)
 {
     LcTool *t = lcreg_find(self, name);
 
     if (t == 0)
-        return -1;
-    return t->invoke(a, args, out);
+        return err(ENOTFOUND, "工具没有注册");
+    return try t->invoke(a, args, out);
+}
+
+/* 测试用：断言某次调用会被工具拒绝（返回 T!error）。
+ * 正常路径返回 err 让 test 失败，拒绝路径吞掉错误后返回 0。 */
+int!error lct_invoke_should_fail(LcRegistry *reg, Str name, Arena *a,
+                                 Str *args)
+{
+    LcToolResult r = { 0 };
+
+    lcreg_invoke(reg, name, a, args, &r) catch e {
+        (void)e;
+        return 0;
+    };
+    return err(ECALL, "工具应当拒绝这次调用");
 }
 
 /* 把 Str 复制成 Arena 里的 NUL 结尾串；放不下返回 0。 */
@@ -149,16 +166,16 @@ Str schema(LcEchoTool *self)
               "\"text\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcEchoTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcEchoTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     char *p = 0;
 
     (void)self;
     if (args == 0 || out == 0)
-        return -1;
+        return err(ECALL, "echo 参数为空");
     p = a->alloc_str(args->s.len);
     if (p == 0)
-        return -1;
+        return err(ECALL, "echo 的 Arena 放不下");
     if (args->s.len > 0)
         memcpy(p, args->s.data, (usize)args->s.len);
     out->ok = 1;
@@ -192,8 +209,7 @@ test "注册、查找、调用 echo" {
         return err(2, "找不到 echo");
     if (lcreg_find(&reg, SS("nope")) != 0)
         return err(3, "不存在的工具却找到了");
-    if (lcreg_invoke(&reg, SS("echo"), &a, &args, &r) != 0)
-        return err(4, "调用 echo 失败");
+    try lcreg_invoke(&reg, SS("echo"), &a, &args, &r);
     if (!r.ok || !r.summary.eq(SS("echo")))
         return err(5, "echo 结果不对");
     if (!r.body.eq(SS("{\"text\":\"hi\"}")))
@@ -212,9 +228,11 @@ test "重名与未注册" {
     lcreg_add(&reg, echo) catch e {
         if (e.id != EDUP)
             return err(1, "重名错误码不对");
-        if (lcreg_invoke(&reg, SS("nope"), &a, &args, &r) != -1)
-            return err(2, "未注册工具应该返回 -1");
-        return 0;
+        lcreg_invoke(&reg, SS("nope"), &a, &args, &r) catch e {
+            (void)e;
+            return 0;
+        };
+        return err(2, "未注册工具应该报错");
     };
     return err(3, "重名没有报错");
 }

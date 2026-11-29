@@ -21,6 +21,7 @@ enum Error {
     LCM_EREAD = 1,
     LCM_EWRITE = 2,
     LCM_ENOMEM = 3,
+    LCM_ECALL = 4,
 };
 
 #define LCM_DIR  ".longcode"
@@ -50,7 +51,7 @@ Str schema(LcmAddTool *self)
               "\"properties\":{\"text\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcmAddTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcmAddTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str text = { 0 };
@@ -58,32 +59,27 @@ int invoke(LcmAddTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCM_ECALL, "参数不是合法 JSON");
     };
     text = doc.get_str("text", "");
     if (text.s.len == 0) {
-        lct_fail(out, SS("text 为空"));
-        return -1;
+        return err(LCM_ECALL, "text 为空");
     }
     fs_mkdir_p(LCM_DIR, 0755) catch e {
         (void)e;
-        lct_fail(out, SS("建 .longcode 目录失败"));
-        return -1;
+        return err(LCM_ECALL, "建 .longcode 目录失败");
     };
     f = fopen(LCM_FILE, "ab");
     if (f == 0) {
-        lct_fail(out, SS("打开 memory.log 失败"));
-        return -1;
+        return err(LCM_ECALL, "打开 memory.log 失败");
     }
     defer fclose(f);
     if (text.s.len > 0
         && fwrite(text.s.data, 1, (usize)text.s.len, f) != (usize)text.s.len) {
-        lct_fail(out, SS("写 memory.log 失败"));
-        return -1;
+        return err(LCM_ECALL, "写 memory.log 失败");
     }
     fputc('\n', f);
     out->ok = 1;
@@ -116,7 +112,7 @@ Str schema(LcmSearchTool *self)
               "\"properties\":{\"query\":{\"type\":\"string\"}}}");
 }
 
-int invoke(LcmSearchTool *self, Arena *a, Str *args, LcToolResult *out)
+int!error invoke(LcmSearchTool *self, Arena *a, Str *args, LcToolResult *out)
 {
     Json doc = { 0 };
     Str q = { 0 };
@@ -129,32 +125,27 @@ int invoke(LcmSearchTool *self, Arena *a, Str *args, LcToolResult *out)
 
     (void)self;
     if (a == 0 || args == 0 || out == 0)
-        return -1;
+        return 0;
     doc = a->json_parse(*args) catch e {
         (void)e;
-        lct_fail(out, SS("参数不是合法 JSON"));
-        return -1;
+        return err(LCM_ECALL, "参数不是合法 JSON");
     };
     q = doc.get_str("query", "");
     if (q.s.len == 0) {
-        lct_fail(out, SS("query 为空"));
-        return -1;
+        return err(LCM_ECALL, "query 为空");
     }
     f = fopen(LCM_FILE, "rb");
     if (f == 0) {
-        lct_fail(out, SS("还没有项目记忆"));
-        return -1;
+        return err(LCM_ECALL, "还没有项目记忆");
     }
     defer fclose(f);
     cap = a->room() - 512;
     if (cap <= 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCM_ECALL, "Arena 放不下结果");
     }
     buf = a->alloc_str(cap);
     if (buf == 0) {
-        lct_fail(out, SS("Arena 放不下结果"));
-        return -1;
+        return err(LCM_ECALL, "Arena 放不下结果");
     }
     buf[0] = 0;
     while (fgets(line, sizeof line, f) != 0 && hits < 100) {
@@ -198,13 +189,15 @@ test "记忆追加与检索" {
     try lcmem_add_tools(&reg);
     if (lcreg_count(&reg) != 2)
         return err(1, "memory 工具数量不对");
-    if (lcreg_invoke(&reg, SS("memory_add"), &a, &add, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("memory_add"), &a, &add, &r);
+    if (!r.ok)
         return err(2, "追加记忆失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("memory_add"), &a, &bad, &r) != 0 || !r.ok)
+    try lcreg_invoke(&reg, SS("memory_add"), &a, &bad, &r);
+    if (!r.ok)
         return err(3, "追加第二条失败");
     a.reset();
-    if (lcreg_invoke(&reg, SS("memory_search"), &a, &find, &r) != 0
+    if (try lcreg_invoke(&reg, SS("memory_search"), &a, &find, &r) != 0
         || !r.ok)
         return err(4, "检索失败");
     if (!r.body.contains(SS("alpha secret 42")))
