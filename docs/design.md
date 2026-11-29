@@ -54,7 +54,8 @@ main.c6                  argv → 形态
   lc.app                 分派
     lc.cli               参数/配置/用法
     lc.agent             状态机 + 回合循环
-      lc.llm             模型接口（mock / OpenAI 兼容 SSE）
+      lc.llm             模型接口（mock / HTTP / SSE / 原生 tool_calls）
+      lc.llm_reply       回复归一：文本 JSON、tool_calls、SSE 分块
       lc.tool            工具注册表（interface Tool）
         lc.tools.fs      读/写/改/补丁/列目录/glob/grep
         lc.tools.exec    run/build/test，超时与输出截断
@@ -147,17 +148,25 @@ interface Tool {
 3. `git_commit` 成功后回填的 commit hash。
 
 `done` 工具与 `agent_finish` 都查这张表；没有证据就拒绝，并提示还差什么。
+`LcToolResult.exit_code/cmd` 记录真实 `pclose` 退出码：`run/build/test`
+失败会清掉 `ok_seq`，避免旧证据让失败任务误报完成。
 
-## 7. 监工（P4）
+## 7. 监工（已落地部分）
 
-主 agent 不亲自把活干完，而是：
+已经落地的部分：
 
-- 先写计划与 todo，再派发自包含任务；
-- worker 是同二进制的另一个模型 profile；
-- 不轮询：worker 完成/失败走事件通道叫醒监工；
-- 台账从事件日志投影，不另存一份 JSONL；
-- 监工是唯一提交者，worker 只给 `COMMIT:` 建议；
-- 退出时 worker detach，`--resume` 能认领。
+- 监工用 `monitor_msg` 和用户讨论，确认前写/执行工具一律硬拒；
+- 用户按 `y` 后监工只调用一次 `spawn_worker`；fork 前在 `LcMonitor`
+  台账登记任务，worker 继承 `worker_id`；
+- worker 用 `lcllm_begin_worker()` 切到执行角色，跑完在退出前回填台账、
+  调 `monitor_summary` 并写 `monitor` 事件；最终 `state.json` 完全由
+  worker 写出，监工只 `waitpid` 拿退出码；
+- 会话 JSONL 严格串行：父进程 fork 前 `lcsess_resync()` 追平序号，避免
+  两个进程写出重复 `seq`；
+- worker 最近 16 条工具观察进入模型提示词，长程上下文不会每步重发。
+
+尚未做的部分：事件驱动多 worker、worker profile 路由、worker detach 后
+的认领，以及监工独占提交的强约束。当前是「一个任务、一个顺序子代理」。
 
 ## 8. 0 依赖交付
 
@@ -174,7 +183,8 @@ interface Tool {
 | `module`/`import` | 一文件一模块，按路径解析 |
 | `defer`/`errdefer` | 文件、Arena、子进程、TUI 恢复 |
 | `T!error`/`try`/`catch` | 工具与 IO 的错误通道 |
-| `T[:]` + `foreach` | 文件内容、行、工具列表 |
+| `T[:]` + `foreach` | 文件内容、行、SSE 的 `data:` 行、工具列表 |
+| `std.data.json` | 供应商 YAML/JSON、模型回复、state.json 恢复 |
 | `interface` | Tool / Llm / Worker |
 | 泛型 `Vec@T` | 工具注册表、事件队列 |
 | 闭包 | 事件回调、工具分派 |
@@ -185,11 +195,13 @@ interface Tool {
 
 ## 10. 路线图
 
-- **P0**（当前）：骨架、CLI、静态交付判据、设计定稿；
+- **P0**：骨架、CLI、静态交付判据、设计定稿 ✅；
 - **P1**：工具注册表 + 文件/补丁/搜索/run + mock LLM + headless 自主回合 ✅；
-- **P2**：C6 async TUI v0 + 验证闸门 + 确认闸门（--yes / y）✅；git 提交待接；
+- **P2**：C6 async TUI v0 + 验证闸门 + 确认闸门（`--yes` / `y`）✅；
+  git 提交/worktree 工具已接 ✅；
 - **P3**：TLS 1.3 直连 + HTTPS 代理 CONNECT ✅（std.net.tlsclient）；
-  流式 SSE、证书验签待做；
-- **P3**：会话 JSONL/恢复、项目记忆、worktree 隔离；
-- **P4**：监工模式（worker profile、事件驱动、台账、认领）；
-- **P5**：真实端点（TLS 1.3 客户端）、图片输入、剪贴板。
+  流式 SSE 与原生 `tool_calls` ✅；完整 CA 验签待做；
+- **P3**：会话 JSONL、`--resume` 恢复、项目记忆 ✅；上下文历史投影 ✅；
+- **P4**：监工讨论/确认/单 worker 派发/收盘汇总 ✅；事件驱动多 worker、
+  worker profile 路由与 detach 认领待做；
+- **P5**：图片输入、剪贴板待做；真实端点已支持 OpenAI 兼容协议。
