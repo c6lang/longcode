@@ -14,6 +14,7 @@ module lc.app;
 import std.core.types;
 import std.text.str;
 import lc.cfg;
+import lc.provider;
 import lc.tool;
 import lc.tools.fs;
 import lc.tools.search;
@@ -25,6 +26,9 @@ import lc.monitor;
 import lc.tools.plan;
 import lc.tools.memory;
 import lc.tools.worker;
+
+/* 配置只读一次；providers 的 Str 指向它自己的存储区。 */
+static LcProviders lcapp_provs;
 
 /* 工具注册表在这里汇总；以后新增 lc.tools.* 只改这一处。 */
 static int!error lcapp_register_tools(LcRegistry *reg, LcState *st,
@@ -55,6 +59,10 @@ static int lcapp_demo(LcConfig *c)
     printf("%s\n", f"workspace = {c->workspace.s}");
     printf("%s\n", f"base_url  = {c->base_url.s}");
     printf("%s\n", f"model     = {c->model.s}");
+    printf("%s\n", f"provider  = {c->provider.s}");
+    printf("%s\n", f"kind      = {c->provider_kind.s}");
+    printf("%s\n", f"proxy     = {c->proxy.s}");
+    printf("%s\n", f"providers = {lcprov_count(&lcapp_provs)}");
     printf("%s\n", f"max_steps = {c->max_steps}");
     lcapp_register_tools(&reg, &st, &v, &mon) catch e {
         fprintf(stderr, "%s\n", f"longcode: {e.msg}");
@@ -79,6 +87,10 @@ static int lcapp_tui(LcConfig *c)
 
 int lcapp_run(int mode, LcConfig *c)
 {
+    lcprov_load(&lcapp_provs, c) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
     switch (mode) {
     case LC_MODE_DEMO:
         return lcapp_demo(c);

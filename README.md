@@ -32,6 +32,23 @@ make C6_ROOT=/path/to/c6 build
 `c6c.yaml` 里的 `include: /home/winger/c6` 是**构建期**的 std 模块搜索
 路径；产物本身不依赖它。
 
+## 多供应商配置
+
+支持两种写法，可混用；加载顺序是「先 `longcode.yaml`，后
+`providers/*.yaml|*.yml`」，同名供应商后者覆盖前者的非空字段：
+
+- **一个文件多个供应商**：`longcode.yaml` 里写 `providers:` 列表
+  （见 [longcode.yaml.example](longcode.yaml.example)）；
+- **一个供应商一个文件**：在 `providers/` 下放 `名字.yaml`，顶层直接写
+  `name` / `base_url` / `model` / `proxy` 等键。
+
+供应商字段：`name`、`kind`（openai/ollama/anthropic/mock）、`base_url`、
+`model`、`api_key_env`（推荐，从环境变量取凭据）、`api_key`（直接写，
+不推荐）、`proxy`（如 `http://127.0.0.1:7890`，留空直连）。
+
+选择优先级：`--provider NAME` > `LONGCODE_PROVIDER` > 文件里的
+`provider:` > 列表第一个。配置路径可用 `LONGCODE_CONFIG` 指定。
+
 ## 交付形态
 
 - 单个静态 ELF（`file` 报 `statically linked`）；

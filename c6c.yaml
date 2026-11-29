@@ -6,6 +6,7 @@ sources:
   - src/main.c6
   - src/lc/app.c6
   - src/lc/cfg.c6
+  - src/lc/provider.c6
   - src/lc/cli.c6
   - src/lc/tool.c6
   - src/lc/verify.c6

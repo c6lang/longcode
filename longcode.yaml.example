@@ -1,0 +1,24 @@
+# longcode 多供应商配置示例。
+#
+# 用法：复制成 longcode.yaml（或把路径给 LONGCODE_CONFIG）。
+# providers/ 目录存在时还会再加载里面的 *.yaml / *.yml，每个文件一个
+# 供应商（顶层直接写 name/base_url/...）；同名供应商后者覆盖前者非空字段。
+
+# 选中的供应商；也可用 --provider 或 LONGCODE_PROVIDER 覆盖。
+provider: local
+
+providers:
+  - name: local
+    kind: openai
+    base_url: http://127.0.0.1:11434/v1
+    model: qwen2.5-coder
+    api_key_env: LOCAL_KEY
+    # 直连留空；走代理写 http://127.0.0.1:7890
+    proxy: ""
+
+  - name: cloud
+    kind: openai
+    base_url: https://api.example.com/v1
+    model: gpt-4o-mini
+    api_key_env: CLOUD_KEY
+    proxy: http://127.0.0.1:7890

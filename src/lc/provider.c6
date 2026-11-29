@@ -1,0 +1,499 @@
+/* lc/provider —— 多供应商 YAML 配置。
+ *
+ * 支持两种摆法，可同时存在，按「先单文件、后目录」的顺序合并：
+ *
+ *   1. longcode.yaml 里一个 providers: 列表（多个供应商合并）；
+ *   2. providers/ 目录下每个 *.yaml / *.yml 放一个供应商（顶层键直接写）。
+ *
+ * 同名供应商后者覆盖前者的非空字段，所以目录可以用来覆盖单文件里的默认值。
+ * 选中的供应商按优先级取：CLI --provider > LONGCODE_PROVIDER > 文件里的
+ * provider: > 列表第一个。proxy 字段只做配置与传递，真正建连在 lc.llm。
+ *
+ * 所有 Str 都指向 LcProviders.storage，生命周期与配置对象一致；YAML 文件
+ * 的临时缓冲在加载完成后就释放。
+ */
+module lc.provider;
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+import std.data.yaml;
+import std.os.fs;
+import std.os.io;
+import lc.cfg;
+
+enum Error {
+    LCPROV_EREAD = 1,      /* 配置文件读不了 */
+    LCPROV_EPARSE = 2,     /* YAML 形状不对 */
+    LCPROV_EFULL = 3,      /* 供应商数量超上限 */
+    LCPROV_ENOTFOUND = 4,  /* 选中的供应商不存在 */
+    LCPROV_ENOMEM = 5,     /* 配置存储区放不下 */
+};
+
+#define LCPROV_MAX 16
+#define LCPROV_STORAGE 65536
+#define LCPROV_PATH 512
+
+struct LcProvider {
+    Str name;
+    Str kind;          /* openai / ollama / anthropic / mock，空 = openai */
+    Str base_url;
+    Str model;
+    Str api_key;       /* 直接写在 yaml 里的凭据（不推荐） */
+    Str api_key_env;   /* 从哪个环境变量取凭据（推荐） */
+    Str proxy;         /* http://host:port，空 = 直连 */
+};
+
+struct LcProviders {
+    LcProvider items[LCPROV_MAX];
+    int n;
+    Str selected;
+    int used;
+    char storage[LCPROV_STORAGE];
+};
+
+void lcprov_init(LcProviders *p)
+{
+    memset(p, 0, sizeof *p);
+}
+
+/* 把视图复制进配置自己的存储区；不写 NUL，返回的 Str 长度精确。 */
+static Str!error lcprov_dup(LcProviders *p, Str v)
+{
+    char *dst = 0;
+    Str out = { 0 };
+
+    if (v.s.len == 0)
+        return out;
+    if (p->used + v.s.len > (int)sizeof p->storage)
+        return err(LCPROV_ENOMEM, "供应商配置存储区放不下");
+    dst = p->storage + p->used;
+    memcpy(dst, v.s.data, (usize)v.s.len);
+    p->used += v.s.len;
+    out = (Str){ (char[:]){ dst, v.s.len } };
+    return out;
+}
+
+int lcprov_count(LcProviders *p)
+{
+    return p->n;
+}
+
+LcProvider *lcprov_at(LcProviders *p, int i)
+{
+    if (i < 0 || i >= p->n)
+        return 0;
+    return &p->items[i];
+}
+
+Str lcprov_selected(LcProviders *p)
+{
+    return p->selected;
+}
+
+int lcprov_find(LcProviders *p, Str name)
+{
+    int i = 0;
+
+    if (name.s.len == 0)
+        return -1;
+    for (i = 0; i < p->n; i++)
+        if (p->items[i].name.eq(name))
+            return i;
+    return -1;
+}
+
+static int!error lcprov_select(LcProviders *p, Str name)
+{
+    if (name.s.len == 0)
+        return 0;
+    p->selected = try lcprov_dup(p, name);
+    return 0;
+}
+
+/* 合并一个供应商：同名则只覆盖非空字段，新名字才追加。 */
+static int!error lcprov_add(LcProviders *p, LcProvider *x)
+{
+    int i = 0;
+
+    if (x->name.s.len == 0)
+        return err(LCPROV_EPARSE, "供应商缺少 name");
+    i = lcprov_find(p, x->name);
+    if (i < 0) {
+        if (p->n >= LCPROV_MAX)
+            return err(LCPROV_EFULL, "供应商数量超过上限");
+        i = p->n;
+        memset(&p->items[i], 0, sizeof p->items[i]);
+        p->n++;
+    }
+    p->items[i].name = try lcprov_dup(p, x->name);
+    if (x->kind.s.len > 0)
+        p->items[i].kind = try lcprov_dup(p, x->kind);
+    if (x->base_url.s.len > 0)
+        p->items[i].base_url = try lcprov_dup(p, x->base_url);
+    if (x->model.s.len > 0)
+        p->items[i].model = try lcprov_dup(p, x->model);
+    if (x->api_key.s.len > 0)
+        p->items[i].api_key = try lcprov_dup(p, x->api_key);
+    if (x->api_key_env.s.len > 0)
+        p->items[i].api_key_env = try lcprov_dup(p, x->api_key_env);
+    if (x->proxy.s.len > 0)
+        p->items[i].proxy = try lcprov_dup(p, x->proxy);
+    return 0;
+}
+
+/* 值先落在栈上的解引号缓冲里，必须立刻复制进配置存储区；
+ * 否则下一条 YAML 会覆盖同一个缓冲，所有字段都指向最后一条。 */
+static int!error lcprov_field(LcProviders *p, LcProvider *cur,
+                              Str key, Str value)
+{
+    if (key.eq(SS("name")))
+        cur->name = try lcprov_dup(p, value);
+    else if (key.eq(SS("kind")))
+        cur->kind = try lcprov_dup(p, value);
+    else if (key.eq(SS("base_url")))
+        cur->base_url = try lcprov_dup(p, value);
+    else if (key.eq(SS("model")))
+        cur->model = try lcprov_dup(p, value);
+    else if (key.eq(SS("api_key")))
+        cur->api_key = try lcprov_dup(p, value);
+    else if (key.eq(SS("api_key_env")))
+        cur->api_key_env = try lcprov_dup(p, value);
+    else if (key.eq(SS("proxy")))
+        cur->proxy = try lcprov_dup(p, value);
+    return 0;
+}
+
+/* YAML 读取器只给原始视图；带引号/转义的值在这里解开。 */
+static Str!error lcprov_value(Str raw, char *buf, int cap)
+{
+    int n = yaml_unquote(raw, buf, cap);
+
+    if (n < 0)
+        return err(LCPROV_EPARSE, "YAML 引号或转义不对");
+    return (Str){ (char[:]){ buf, n } };
+}
+
+static int!error lcprov_flush(LcProviders *p, LcProvider *cur, int *have)
+{
+    if (!*have)
+        return 0;
+    try lcprov_add(p, cur);
+    memset(cur, 0, sizeof *cur);
+    *have = 0;
+    return 0;
+}
+
+/* 解析一段 YAML。两种文档形状共用这个入口：
+ *   - 顶层直接写 name/base_url/...（一个文件一个供应商）；
+ *   - 顶层 providers:，下面 - name: ... 的列表。 */
+int!error lcprov_load_text(LcProviders *p, Str text)
+{
+    YamlReader r = yaml_open(text.s.data, text.s.len);
+    YamlEntry e = { 0 };
+    LcProvider cur = { 0 };
+    char valbuf[1024] = { 0 };
+    Str val = { 0 };
+    int have = 0;
+    int in_list = 0;
+    int rc = 0;
+
+    while ((rc = r.next(&e)) == 1) {
+        if (e.kind != YAML_KEY && e.kind != YAML_ITEM_KEY)
+            continue;
+        if (e.depth == 0 && e.kind == YAML_KEY) {
+            if (e.key.eq(SS("provider"))) {
+                val = try lcprov_value(e.value, valbuf, (int)sizeof valbuf);
+                try lcprov_select(p, val);
+                continue;
+            }
+            if (e.key.eq(SS("providers"))) {
+                try lcprov_flush(p, &cur, &have);
+                in_list = 1;
+                continue;
+            }
+            if (in_list)
+                continue;
+            if (!have) {
+                memset(&cur, 0, sizeof cur);
+                have = 1;
+            }
+            val = try lcprov_value(e.value, valbuf, (int)sizeof valbuf);
+            try lcprov_field(p, &cur, e.key, val);
+            continue;
+        }
+        if (!in_list)
+            continue;
+        if (e.kind == YAML_ITEM_KEY && e.depth == 1
+            && e.key.eq(SS("name"))) {
+            try lcprov_flush(p, &cur, &have);
+            memset(&cur, 0, sizeof cur);
+            have = 1;
+            val = try lcprov_value(e.value, valbuf, (int)sizeof valbuf);
+            cur.name = try lcprov_dup(p, val);
+            continue;
+        }
+        if (have && e.kind == YAML_KEY && e.depth >= 2) {
+            val = try lcprov_value(e.value, valbuf, (int)sizeof valbuf);
+            try lcprov_field(p, &cur, e.key, val);
+        }
+    }
+    if (rc < 0)
+        return err(LCPROV_EPARSE, "YAML 缩进或结构不对");
+    try lcprov_flush(p, &cur, &have);
+    return 0;
+}
+
+static int!error lcprov_read_file(char *path, char **out, int *len)
+{
+    Reader rd = reader_open(path);
+    Reader *pr = &rd;
+    char *buf = 0;
+    int n = 0;
+
+    *out = 0;
+    *len = 0;
+    if (!pr->ok())
+        return err(LCPROV_EREAD, "配置文件打不开");
+    buf = (char *)malloc(LCPROV_STORAGE);
+    if (buf == 0)
+        return err(LCPROV_ENOMEM, "读配置时内存不足");
+    n = pr->read_all(buf, LCPROV_STORAGE);
+    pr->close();
+    if (n < 0) {
+        free(buf);
+        return err(LCPROV_EREAD, "配置文件读不完或超过 64KB");
+    }
+    *out = buf;
+    *len = n;
+    return 0;
+}
+
+int!error lcprov_load_file(LcProviders *p, char *path)
+{
+    char *buf = 0;
+    int n = 0;
+    Str text = { 0 };
+
+    try lcprov_read_file(path, &buf, &n);
+    text = (Str){ (char[:]){ buf, n } };
+    lcprov_load_text(p, text) catch e {
+        free(buf);
+        return e;
+    };
+    free(buf);
+    return 0;
+}
+
+/* 目录不存在时静默跳过：providers/ 是可选的。名字按字节序读，
+ * 合并结果与目录顺序无关（同名覆盖只发生在同名之间）。 */
+int!error lcprov_load_dir(LcProviders *p, char *dir)
+{
+    Dir d = dir_open(dir);
+    Dir *pd = &d;
+    char name[256] = { 0 };
+    char path[LCPROV_PATH] = { 0 };
+    int is_dir = 0;
+    int rc = 0;
+
+    if (!pd->ok())
+        return 0;
+    while ((rc = pd->next(name, sizeof name, &is_dir)) > 0) {
+        Str n = { 0 };
+
+        if (is_dir)
+            continue;
+        n = str(name);
+        if (!n.ends_with(S(".yaml")) && !n.ends_with(S(".yml")))
+            continue;
+        snprintf(path, sizeof path, "%s/%s", dir, name);
+        try lcprov_load_file(p, path);
+    }
+    pd->close();
+    if (rc == -1)
+        return err(LCPROV_EREAD, "读 providers 目录失败");
+    return 0;
+}
+
+/* 环境变量名是运行时拼的，先落到栈上的 NUL 结尾缓冲。 */
+static Str lcprov_env_value(Str name)
+{
+    char key[128] = { 0 };
+    char *v = 0;
+
+    if (name.s.len <= 0 || name.s.len >= (int)sizeof key)
+        return SS("");
+    memcpy(key, name.s.data, (usize)name.s.len);
+    v = getenv(key);
+    if (v == 0 || v[0] == 0)
+        return SS("");
+    return str(v);
+}
+
+static int!error lcprov_apply(LcProviders *p, LcConfig *c)
+{
+    int i = lcprov_find(p, p->selected);
+    LcProvider *x = 0;
+    Str key = { 0 };
+
+    if (i < 0)
+        return err(LCPROV_ENOTFOUND, "选中的供应商不存在");
+    x = &p->items[i];
+    c->provider = x->name;
+    if (x->kind.s.len > 0)
+        c->provider_kind = x->kind;
+    if (x->base_url.s.len > 0)
+        c->base_url = x->base_url;
+    if (x->model.s.len > 0)
+        c->model = x->model;
+    if (x->proxy.s.len > 0)
+        c->proxy = x->proxy;
+    if (x->api_key.s.len > 0) {
+        c->api_key = x->api_key;
+    } else {
+        key = lcprov_env_value(x->api_key_env);
+        if (key.s.len > 0)
+            c->api_key = key;
+    }
+    return 0;
+}
+
+/* 读配置 + 选供应商 + 覆盖 LcConfig。没有配置文件时保持环境变量/默认值。 */
+int!error lcprov_load(LcProviders *p, LcConfig *c)
+{
+    char *path = getenv("LONGCODE_CONFIG");
+    char *sel = getenv("LONGCODE_PROVIDER");
+
+    lcprov_init(p);
+    if (path != 0 && path[0] != 0)
+        try lcprov_load_file(p, path);
+    else if (fs_exists((char *)"longcode.yaml"))
+        try lcprov_load_file(p, (char *)"longcode.yaml");
+    try lcprov_load_dir(p, (char *)"providers");
+
+    /* CLI 已经写进 c->provider 的优先；其次是环境变量；再其次是文件。 */
+    if (c->provider.s.len == 0 && sel != 0 && sel[0] != 0)
+        try lcprov_select(p, str(sel));
+    if (c->provider.s.len > 0)
+        try lcprov_select(p, c->provider);
+    if (p->selected.s.len == 0 && p->n > 0)
+        try lcprov_select(p, p->items[0].name);
+    if (p->selected.s.len > 0)
+        try lcprov_apply(p, c);
+    return 0;
+}
+
+test "单文件 providers 列表与代理" {
+    LcProviders p = { 0 };
+    LcProvider *x = 0;
+    char *doc = "provider: fast\n"
+        "providers:\n"
+        "  - name: fast\n"
+        "    base_url: http://127.0.0.1:11434/v1\n"
+        "    model: qwen2.5\n"
+        "    proxy: http://127.0.0.1:7890\n"
+        "  - name: backup\n"
+        "    base_url: https://api.example.com/v1\n"
+        "    api_key_env: BACKUP_KEY\n";
+
+    lcprov_init(&p);
+    try lcprov_load_text(&p, str(doc));
+    if (p.n != 2)
+        return err(1, "供应商数量不对");
+    if (!p.selected.eq(SS("fast")))
+        return err(2, "provider 选择没读到");
+    x = lcprov_at(&p, lcprov_find(&p, SS("fast")));
+    if (x == 0 || !x->proxy.eq(SS("http://127.0.0.1:7890")))
+        return err(3, "proxy 没读到");
+    if (!x->base_url.eq(SS("http://127.0.0.1:11434/v1")))
+        return err(4, "base_url 没读到");
+    x = lcprov_at(&p, lcprov_find(&p, SS("backup")));
+    if (x == 0 || !x->api_key_env.eq(SS("BACKUP_KEY")))
+        return err(5, "api_key_env 没读到");
+}
+
+test "一个文件一个供应商 + 同名覆盖" {
+    LcProviders p = { 0 };
+    char *one = "name: edge\n"
+        "base_url: http://edge/v1\n"
+        "model: small\n";
+    char *two = "name: edge\n"
+        "proxy: http://proxy:8080\n";
+    LcProvider *x = 0;
+
+    lcprov_init(&p);
+    try lcprov_load_text(&p, str(one));
+    try lcprov_load_text(&p, str(two));
+    if (p.n != 1)
+        return err(1, "同名供应商没有合并");
+    x = lcprov_at(&p, 0);
+    if (!x->base_url.eq(SS("http://edge/v1")))
+        return err(2, "合并没有保留旧字段");
+    if (!x->proxy.eq(SS("http://proxy:8080")))
+        return err(3, "合并没有写入新字段");
+    if (p.selected.s.len != 0)
+        return err(4, "没写 provider 时不应有选中项");
+}
+
+test "providers 目录逐文件加载" {
+    LcProviders p = { 0 };
+    char dir[128] = { 0 };
+    char one[256] = { 0 };
+    char two[256] = { 0 };
+    FILE *f = 0;
+    LcProvider *x = 0;
+
+    snprintf(dir, sizeof dir, "/tmp/lcprov-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    snprintf(one, sizeof one, "%s/one.yaml", dir);
+    snprintf(two, sizeof two, "%s/two.yml", dir);
+    f = fopen(one, "wb");
+    if (f == 0)
+        return err(1, "写测试配置失败");
+    fputs("name: one\nbase_url: http://one/v1\nproxy: http://p1\n", f);
+    fclose(f);
+    f = fopen(two, "wb");
+    if (f == 0)
+        return err(2, "写测试配置失败");
+    fputs("name: two\nbase_url: http://two/v1\n", f);
+    fclose(f);
+
+    lcprov_init(&p);
+    try lcprov_load_dir(&p, dir);
+    if (p.n != 2)
+        return err(3, "目录里的供应商数量不对");
+    x = lcprov_at(&p, lcprov_find(&p, SS("one")));
+    if (x == 0 || !x->proxy.eq(SS("http://p1")))
+        return err(4, "第一个文件没读到 proxy");
+    x = lcprov_at(&p, lcprov_find(&p, SS("two")));
+    if (x == 0 || !x->base_url.eq(SS("http://two/v1")))
+        return err(5, "第二个文件没读到");
+    (void)remove(one);
+    (void)remove(two);
+    (void)rmdir(dir);
+}
+
+test "选中不存在的供应商报错" {
+    LcProviders p = { 0 };
+    LcConfig c = lcfg_literal();
+    char *doc = "provider: missing\n"
+        "providers:\n"
+        "  - name: fast\n"
+        "    base_url: http://a\n";
+
+    lcprov_init(&p);
+    try lcprov_load_text(&p, str(doc));
+    lcprov_apply(&p, &c) catch e {
+        if (e.id != LCPROV_ENOTFOUND)
+            return err(1, "错误码不对");
+        return 0;
+    };
+    return err(2, "不存在的供应商没有报错");
+}

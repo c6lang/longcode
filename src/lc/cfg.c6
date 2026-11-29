@@ -28,6 +28,9 @@ struct LcConfig {
     Str base_url;     /* OpenAI 兼容端点 */
     Str api_key;      /* 凭据；mock 模式不需要 */
     Str model;        /* 模型名；mock 模式下是 "mock" */
+    Str provider;     /* 选中的供应商；空 = 用默认/第一个 */
+    Str provider_kind;/* openai / ollama / anthropic / mock */
+    Str proxy;        /* http://host:port；空 = 直连 */
     int max_steps;    /* 自主循环最多几步 */
     int headless;     /* 1 = 非交互 */
     int allow_shell;  /* 1 = 允许跑 shell 工具 */
@@ -44,6 +47,9 @@ void lcfg_defaults(LcConfig *c)
     c->base_url = SS(LCFG_DEFAULT_BASE_URL);
     c->api_key = SS("");
     c->model = SS(LCFG_DEFAULT_MODEL);
+    c->provider = SS("");
+    c->provider_kind = SS("openai");
+    c->proxy = SS("");
     c->max_steps = LCFG_DEFAULT_MAX_STEPS;
     c->headless = 0;
     c->allow_shell = 1;
@@ -70,6 +76,10 @@ int!error lcfg_from_env(LcConfig *c)
     c->base_url = lcfg_env_str("LONGCODE_BASE_URL", c->base_url);
     c->api_key = lcfg_env_str("LONGCODE_API_KEY", c->api_key);
     c->model = lcfg_env_str("LONGCODE_MODEL", c->model);
+    c->provider = lcfg_env_str("LONGCODE_PROVIDER", c->provider);
+    c->provider_kind = lcfg_env_str("LONGCODE_PROVIDER_KIND",
+                                    c->provider_kind);
+    c->proxy = lcfg_env_str("LONGCODE_PROXY", c->proxy);
 
     raw = lcfg_env_str("LONGCODE_MAX_STEPS", SS(""));
     if (raw.s.len > 0) {

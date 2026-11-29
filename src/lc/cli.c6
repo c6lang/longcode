@@ -29,10 +29,11 @@ enum Error {
 int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
                      int *action)
 {
-    ArgSpec specs[3] = {
+    ArgSpec specs[4] = {
         { { S("--version") }, 0, 0 },
         { { S("--headless") }, 0, 0 },
         { { S("--demo") }, 0, 0 },
+        { { S("--provider") }, 0, 1 },
     };
     Args a = args_open(argc, argv);
     Arg arg = { 0 };
@@ -40,7 +41,7 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
     lcfg_defaults(c);
     try lcfg_from_env(c);
 
-    while (a.next(specs, 3, &arg) == 1) {
+    while (a.next(specs, 4, &arg) == 1) {
         if (arg.kind == ARG_POSITIONAL) {
             c->task = arg.name;
             continue;
@@ -52,6 +53,8 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
             c->headless = 1;
         } else if (arg.spec == 2) {
             *mode = LC_MODE_DEMO;
+        } else if (arg.spec == 3) {
+            c->provider = arg.value;
         }
     }
     if (a.err != ARG_OK)
@@ -64,9 +67,11 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
 
 int lcli_usage(void)
 {
-    fprintf(stderr, "%s\n", f"用法: longcode [--headless|--demo] \"需求\"");
+    fprintf(stderr, "%s\n",
+            f"用法: longcode [--headless|--demo] [--provider NAME] \"需求\"");
     fprintf(stderr, "%s\n", f"  --headless  非交互跑一次任务（CI/测试）");
     fprintf(stderr, "%s\n", f"  --demo      打印配置与工具，不联网");
+    fprintf(stderr, "%s\n", f"  --provider  选 longcode.yaml 里的供应商");
     return 2;
 }
 
