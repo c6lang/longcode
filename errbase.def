@@ -1,0 +1,9 @@
+# longcode 的错误码号段。
+# 格式：<模块名> <slot>；slot 取 0x6100..0x7FFF。
+lc.cfg   0x6100
+lc.cli   0x6101
+lc.app   0x6102
+lc.tool  0x6103
+lc.agent 0x6104
+lc.llm   0x6105
+lc.tui   0x6106

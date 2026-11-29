@@ -1,37 +1,32 @@
 /* longcode —— 自主编程 agent 的入口。
  *
- * 只做三件事：读 argv、选运行形态、把控制权交给 lc.app。
- * 自主编程的控制台在 TUI；--headless / --demo 给 CI 与测试用。
+ * main 只做三件事：解析参数、处理 --version/用法、把控制权交给 lc.app。
+ * 真正的状态机在 lc.agent，控制台在 lc.tui。
  */
 #include <stdio.h>
-#include <string.h>
 
 #include "lc/mode.h"
+#include "lc/version.h"
 
+import lc.cfg;
+import lc.cli;
 import lc.app;
 
 int main(int argc, char **argv)
 {
+    LcConfig c = { 0 };
     int mode = LC_MODE_TUI;
-    char *task = 0;
-    int i = 0;
+    int action = LC_ACTION_RUN;
+    int rc = 0;
 
-    for (i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--version") == 0) {
-            printf("longcode 0.1.0\n");
-            return 0;
-        }
-        if (strcmp(argv[i], "--headless") == 0) {
-            mode = LC_MODE_HEADLESS;
-            continue;
-        }
-        if (strcmp(argv[i], "--demo") == 0) {
-            mode = LC_MODE_DEMO;
-            continue;
-        }
-        if (argv[i][0] != '-') {
-            task = argv[i];
-        }
-    }
-    return lc.app.run(mode, task);
+    lcli_parse(&c, argc, argv, &mode, &action) catch e {
+        fprintf(stderr, "%s\n", f"longcode: {e.msg}");
+        return 2;
+    };
+    if (action == LC_ACTION_VERSION)
+        return lcli_version();
+    if (action == LC_ACTION_USAGE)
+        return lcli_usage();
+    rc = lcapp_run(mode, &c);
+    return rc;
 }

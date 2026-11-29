@@ -1,66 +1,113 @@
 /* lc/cfg —— longcode 的运行配置。
  *
- * 第一版只认环境变量与命令行；配置文件（longcode.yaml）在下一版接进来。
- * 字符串一律是借来的视图（argv / getenv），本层不拥有、不释放。
+ * 第一个真正用 C6 惯用法的模块：
+ *   - 字符串是 Str（char[:] 视图），不是裸 char *；
+ *   - 环境变量解析用 Str.to_int + T!error，不吞错；
+ *   - 每个模块自己的 enum Error 号段；
+ *   - 文件尾有 test 块，c6c test 直接跑。
+ *
+ * 字符串一律借用 argv/getenv，本层不拥有内存。
  */
 module lc.cfg;
 
 #include <stdlib.h>
 
-import std.core.types;
+#include "lc/str.h"
 
-/* 默认值集中在这里，测试只断言这一处。 */
+import std.core.types;
+import std.text.str;
+
+enum Error {
+    EBAD_ENV = 1,     /* 环境变量写法不对 */
+    EBAD_RANGE = 2,   /* 数值越界 */
+};
+
+struct LcConfig {
+    Str workspace;    /* 工作区根；默认 "." */
+    Str task;         /* 需求原文；可空 */
+    Str base_url;     /* OpenAI 兼容端点 */
+    Str api_key;      /* 凭据；mock 模式不需要 */
+    Str model;        /* 模型名；mock 模式下是 "mock" */
+    int max_steps;    /* 自主循环最多几步 */
+    int headless;     /* 1 = 非交互 */
+    int allow_shell;  /* 1 = 允许跑 shell 工具 */
+};
+
 #define LCFG_DEFAULT_BASE_URL "http://127.0.0.1:11434/v1"
 #define LCFG_DEFAULT_MODEL    "mock"
 #define LCFG_DEFAULT_MAX_STEPS 64
 
-struct LcConfig {
-    char *workspace;   /* 工作区根；默认 "." */
-    char *task;        /* 需求原文；可空 */
-    char *base_url;    /* OpenAI 兼容端点 */
-    char *api_key;     /* 凭据；可空（mock 模式不需要） */
-    char *model;       /* 模型名；mock 模式下是 "mock" */
-    int max_steps;     /* 自主循环最多几步 */
-    int headless;      /* 1 = 非交互 */
-    int allow_shell;   /* 1 = 允许跑 shell 工具 */
-};
-
-/* 取环境变量；空串按「没设」处理，返回 fallback。 */
-static char *env_or(char *name, char *fallback)
-{
-    char *v = getenv(name);
-
-    if (v == 0 || v[0] == 0)
-        return fallback;
-    return v;
-}
-
 void lcfg_defaults(LcConfig *c)
 {
-    c->workspace = ".";
-    c->task = 0;
-    c->base_url = LCFG_DEFAULT_BASE_URL;
-    c->api_key = "";
-    c->model = LCFG_DEFAULT_MODEL;
+    c->workspace = SS(".");
+    c->task = SS("");
+    c->base_url = SS(LCFG_DEFAULT_BASE_URL);
+    c->api_key = SS("");
+    c->model = SS(LCFG_DEFAULT_MODEL);
     c->max_steps = LCFG_DEFAULT_MAX_STEPS;
     c->headless = 0;
     c->allow_shell = 1;
 }
 
-/* env 覆盖默认值。优先级：CLI > env > 默认。CLI 在 lcli_parse 里最后盖。 */
-void lcfg_from_env(LcConfig *c)
+/* 取环境变量；空串按「没设」处理。 */
+static Str lcfg_env_str(char *name, Str fallback)
 {
-    c->workspace = env_or("LONGCODE_WORKSPACE", c->workspace);
-    c->base_url = env_or("LONGCODE_BASE_URL", c->base_url);
-    c->api_key = env_or("LONGCODE_API_KEY", c->api_key);
-    c->model = env_or("LONGCODE_MODEL", c->model);
+    char *v = getenv(name);
+
+    if (v == 0 || v[0] == 0)
+        return fallback;
+    return str(v);
 }
 
-/* 供测试直接构造一份「指向字面量」的配置，不读环境。 */
+/* 环境变量覆盖默认值；CLI 在 lcli_parse 里最后盖。
+ * 写错的环境变量是硬错误——不静默回退到默认值，否则用户以为生效了。 */
+int!error lcfg_from_env(LcConfig *c)
+{
+    Str raw = { 0 };
+    int n = 0;
+
+    c->workspace = lcfg_env_str("LONGCODE_WORKSPACE", c->workspace);
+    c->base_url = lcfg_env_str("LONGCODE_BASE_URL", c->base_url);
+    c->api_key = lcfg_env_str("LONGCODE_API_KEY", c->api_key);
+    c->model = lcfg_env_str("LONGCODE_MODEL", c->model);
+
+    raw = lcfg_env_str("LONGCODE_MAX_STEPS", SS(""));
+    if (raw.s.len > 0) {
+        try raw.to_int(&n);
+        if (n < 1 || n > 10000)
+            return err(EBAD_RANGE, "LONGCODE_MAX_STEPS 必须在 1..10000");
+        c->max_steps = n;
+    }
+    return 0;
+}
+
+/* 测试与调用方构造一份纯默认值。 */
 LcConfig lcfg_literal(void)
 {
     LcConfig c = { 0 };
 
     lcfg_defaults(&c);
     return c;
+}
+
+test "默认值与类型" {
+    LcConfig c = lcfg_literal();
+
+    if (!c.model.eq(SS("mock")))
+        return err(1, "model 默认值不是 mock");
+    if (c.max_steps != LCFG_DEFAULT_MAX_STEPS)
+        return err(2, "max_steps 默认值不对");
+    if (!c.workspace.eq(SS(".")))
+        return err(3, "workspace 默认值不是 .");
+    if (c.headless != 0 || c.allow_shell != 1)
+        return err(4, "布尔默认值不对");
+}
+
+test "Str 视图不带结尾 NUL" {
+    Str s = SS("abc");
+
+    if (s.s.len != 3)
+        return err(1, "SS() 长度算进了 NUL");
+    if (s.at(1) != 'b')
+        return err(2, "Str.at 越界或内容不对");
 }

@@ -1,28 +1,59 @@
-/* lc/app —— longcode 的应用外壳。
+/* lc/app —— 三种运行形态的分派与占位实现。
  *
- * 只做分派：把运行形态交给 lc.cli 的三个入口。真正的自主循环在
- * lc.agent，控制台在 lc.tui；本文件不持有任何状态。
+ * 真正的自主循环（lc.agent）和异步 TUI（lc.tui）接进来之后，
+ * 这里只保留「形态 → 入口」这一层，不持有状态。
  */
 module lc.app;
 
 #include <stdio.h>
-#include <string.h>
 
 #include "lc/mode.h"
+#include "lc/str.h"
+#include "lc/version.h"
 
+import std.core.types;
+import std.text.str;
 import lc.cfg;
-import lc.cli;
 
-int run(int mode, char *task)
+static int lcapp_demo(LcConfig *c)
 {
-    LcConfig cfg = { 0 };
-    int rc = lcli_parse(&cfg, mode, task);
+    printf("%s %s\n", LC_PROGRAM, LC_VERSION);
+    printf("%s\n", f"workspace = {c->workspace.s}");
+    printf("%s\n", f"base_url  = {c->base_url.s}");
+    printf("%s\n", f"model     = {c->model.s}");
+    printf("%s\n", f"max_steps = {c->max_steps}");
+    return 0;
+}
+
+static int lcapp_headless(LcConfig *c)
+{
+    printf("%s\n", f"longcode: headless 尚未接通（task = {c->task.s}）");
+    return 3;
+}
+
+static int lcapp_tui(LcConfig *c)
+{
+    printf("%s\n", f"longcode: TUI 尚未接通（按 ctrl-c 退出）");
+    (void)c;
+    return 3;
+}
+
+int lcapp_run(int mode, LcConfig *c)
+{
+    switch (mode) {
+    case LC_MODE_DEMO:
+        return lcapp_demo(c);
+    case LC_MODE_HEADLESS:
+        return lcapp_headless(c);
+    default:
+        return lcapp_tui(c);
+    }
+}
+
+test "形态分派不越界" {
+    LcConfig c = lcfg_literal();
+    int rc = lcapp_demo(&c);
 
     if (rc != 0)
-        return rc;
-    if (mode == LC_MODE_DEMO)
-        return lcli_demo(&cfg);
-    if (mode == LC_MODE_HEADLESS)
-        return lcli_headless(&cfg);
-    return lcli_tui(&cfg);
+        return err(1, "demo 应该成功");
 }

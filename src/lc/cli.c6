@@ -1,60 +1,107 @@
-/* lc/cli —— argv/env 到 LcConfig 的解析，以及三种运行形态的分派。
+/* lc/cli —— argv/env 解析。
  *
- * headless / demo / tui 的具体实现在后面的模块里；本文件只保证
- * 参数解析与错误信息是稳定的，测试从这里进。
+ * 用 C6 std.os.args 的规格表，而不是手写 strcmp 循环：
+ *   - 规格表声明「哪个选项吃值」，解析器按声明消费；
+ *   - 位置参数与选项可以任意穿插；
+ *   - 解析失败带稳定错误码，由 main 统一打印。
+ *
+ * 这个模块只解析，不执行；执行在 lc.app。
  */
 module lc.cli;
 
 #include <stdio.h>
 #include <string.h>
-#include <stdlib.h>
 
 #include "lc/mode.h"
+#include "lc/str.h"
+#include "lc/version.h"
 
 import std.core.types;
+import std.os.args;
+import std.text.str;
 import lc.cfg;
 
-int lcli_parse(LcConfig *c, int mode, char *task)
+enum Error {
+    EUSAGE = 1,       /* 参数用法错误 */
+    EMISSING_TASK = 2,
+};
+
+int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
+                     int *action)
 {
+    ArgSpec specs[3] = {
+        { { S("--version") }, 0, 0 },
+        { { S("--headless") }, 0, 0 },
+        { { S("--demo") }, 0, 0 },
+    };
+    Args a = args_open(argc, argv);
+    Arg arg = { 0 };
+
     lcfg_defaults(c);
-    lcfg_from_env(c);
-    c->headless = (mode == LC_MODE_HEADLESS);
-    if (task != 0)
-        c->task = task;
+    try lcfg_from_env(c);
+
+    while (a.next(specs, 3, &arg) == 1) {
+        if (arg.kind == ARG_POSITIONAL) {
+            c->task = arg.name;
+            continue;
+        }
+        if (arg.spec == 0) {
+            *action = LC_ACTION_VERSION;
+        } else if (arg.spec == 1) {
+            *mode = LC_MODE_HEADLESS;
+            c->headless = 1;
+        } else if (arg.spec == 2) {
+            *mode = LC_MODE_DEMO;
+        }
+    }
+    if (a.err != ARG_OK)
+        return err(EUSAGE, "参数解析失败（--headless / --demo / --version）");
+    if (*action == LC_ACTION_RUN && *mode == LC_MODE_HEADLESS
+        && c->task.s.len == 0)
+        return err(EMISSING_TASK, "headless 需要一条需求");
     return 0;
 }
 
 int lcli_usage(void)
 {
-    fprintf(stderr, "用法: longcode [--headless|--demo] \"需求\"\n");
-    fprintf(stderr, "  --headless  非交互跑一次任务（CI/测试）\n");
-    fprintf(stderr, "  --demo      打印工具与配置，不联网\n");
+    fprintf(stderr, "%s\n", f"用法: longcode [--headless|--demo] \"需求\"");
+    fprintf(stderr, "%s\n", f"  --headless  非交互跑一次任务（CI/测试）");
+    fprintf(stderr, "%s\n", f"  --demo      打印配置与工具，不联网");
     return 2;
 }
 
-int lcli_demo(LcConfig *c)
+int lcli_version(void)
 {
-    printf("longcode 0.1.0\n");
-    printf("workspace = %s\n", c->workspace);
-    printf("base_url  = %s\n", c->base_url);
-    printf("model     = %s\n", c->model);
-    printf("max_steps = %d\n", c->max_steps);
+    printf("%s %s\n", LC_PROGRAM, LC_VERSION);
     return 0;
 }
 
-int lcli_headless(LcConfig *c)
-{
-    if (c->task == 0) {
-        fprintf(stderr, "longcode: --headless 需要一条需求\n");
-        return lcli_usage();
-    }
-    printf("longcode: headless 尚未接通（task = %s）\n", c->task);
-    return 3;
+test "位置参数进 task" {
+    LcConfig c = { 0 };
+    int mode = LC_MODE_TUI;
+    int action = LC_ACTION_RUN;
+    char *argv[3] = { "longcode", "--headless", "修复登录页" };
+
+    /* 直接构造 argv，绕开真实的环境变量（测试只验解析形状）。 */
+    lcfg_defaults(&c);
+    try lcli_parse(&c, 3, argv, &mode, &action);
+    if (mode != LC_MODE_HEADLESS)
+        return err(1, "--headless 没切到 headless");
+    if (!c.task.eq(SS("修复登录页")))
+        return err(2, "位置参数没进 task");
 }
 
-int lcli_tui(LcConfig *c)
-{
-    printf("longcode: TUI 尚未接通（按 ctrl-c 退出）\n");
-    (void)c;
-    return 3;
+test "headless 缺需求是错误" {
+    LcConfig c = { 0 };
+    int mode = LC_MODE_TUI;
+    int action = LC_ACTION_RUN;
+    char *argv[2] = { "longcode", "--headless" };
+
+    lcfg_defaults(&c);
+    lcli_parse(&c, 2, argv, &mode, &action) catch e {
+        if (e.id != EMISSING_TASK)
+            return err(1, "缺需求的错误码不对");
+        return 0;
+    };
+    return err(2, "缺需求没有报错");
 }
