@@ -1,0 +1,418 @@
+/* lc/tools/exec —— 跑命令、构建、测试、git 查询与提交。
+ *
+ * 执行统一走 popen("/bin/sh -c")，把 stderr 并进 stdout：
+ *   - 输出写进调用方 Arena，超过上限就截断并在 evidence 里如实记录；
+ *   - 工具返回 0 表示「命令跑完了」，命令本身的成败看 LcToolResult.ok；
+ *   - 超时/取消是 lc.agent 的事，这一层不做假的超时。
+ *
+ * git_commit 只在调用方已经过验证闸门后被调用；它自己不认识 lc.verify，
+ * 避免两个模块互相依赖。
+ */
+module lc.tools.exec;
+
+#include <stdio.h>
+#include <string.h>
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.text.str;
+import lc.tool;
+
+enum Error {
+    LCEX_EPOPEN = 1,
+    LCEX_ENOMEM = 2,
+    LCEX_EARGS = 3,
+};
+
+/* ---- 通用执行 ---- */
+
+static Str lcex_capture(Arena *a, Str cmd, LcToolResult *out)
+{
+    char *cmdline = 0;
+    char *buf = 0;
+    FILE *f = 0;
+    int cap = 0;
+    int n = 0;
+    int rc = 0;
+
+    if (a == 0 || out == 0)
+        return SS("");
+    cmdline = lct_arena_cstr(a, str(f"{cmd.s} 2>&1"));
+    if (cmdline == 0) {
+        lct_fail(out, SS("Arena 放不下命令"));
+        return SS("");
+    }
+    cap = a->room() - 256;
+    if (cap > 262144)
+        cap = 262144;
+    if (cap <= 0) {
+        lct_fail(out, SS("Arena 放不下输出"));
+        return SS("");
+    }
+    buf = a->alloc_str(cap);
+    if (buf == 0) {
+        lct_fail(out, SS("Arena 放不下输出"));
+        return SS("");
+    }
+    f = popen(cmdline, "r");
+    if (f == 0) {
+        lct_fail(out, SS("popen 失败"));
+        return SS("");
+    }
+    while (n < cap - 1) {
+        int got = (int)fread(buf + n, 1, (usize)(cap - 1 - n), f);
+
+        if (got <= 0)
+            break;
+        n += got;
+    }
+    buf[n] = 0;
+    /* c6 的 pclose 直接给退出码（实测 exit 3 -> 3），不要再套
+     * WIFEXITED/WEXITSTATUS，那会把 3 当成 wait 状态算成 0。 */
+    rc = pclose(f);
+    out->ok = rc == 0;
+    out->summary = lct_arena_str(a, str(f"rc={rc}：{cmd.s}"));
+    out->body = str(buf);
+    out->evidence = lct_arena_str(a, str(f"cmd={cmd.s} rc={rc}"));
+    return out->body;
+}
+
+/* 单引号包一层；内部的 ' 写成 '\''。 */
+static Str lcex_shquote(Arena *a, Str s)
+{
+    char *p = 0;
+    int i = 0;
+    int w = 0;
+
+    p = a->alloc_str(s.s.len * 4 + 3);
+    if (p == 0)
+        return SS("");
+    p[w++] = '\'';
+    for (i = 0; i < s.s.len; i++) {
+        if (s.s.data[i] == '\'') {
+            p[w++] = '\'';
+            p[w++] = '\\';
+            p[w++] = '\'';
+            p[w++] = '\'';
+        } else {
+            p[w++] = s.s.data[i];
+        }
+    }
+    p[w++] = '\'';
+    p[w] = 0;
+    return str(p);
+}
+
+/* ---- run ---- */
+
+struct LcRunTool {
+    int unused;
+};
+
+Str name(LcRunTool *self)
+{
+    (void)self;
+    return SS("run");
+}
+
+Str summary(LcRunTool *self)
+{
+    (void)self;
+    return SS("在工作区跑一条 shell 命令并捕获输出");
+}
+
+Str schema(LcRunTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"cmd\"],"
+              "\"properties\":{\"cmd\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcRunTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str cmd = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    cmd = doc.get_str("cmd", "");
+    if (cmd.s.len == 0) {
+        lct_fail(out, SS("cmd 为空"));
+        return -1;
+    }
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
+/* ---- build / test：默认命令可按仓库替换 ---- */
+
+struct LcBuildTool {
+    int unused;
+};
+
+Str name(LcBuildTool *self)
+{
+    (void)self;
+    return SS("build");
+}
+
+Str summary(LcBuildTool *self)
+{
+    (void)self;
+    return SS("构建当前仓库（默认 c6c build）");
+}
+
+Str schema(LcBuildTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"properties\":{"
+              "\"cmd\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcBuildTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str cmd = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    cmd = doc.get_str("cmd", "c6c build");
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
+struct LcTestTool {
+    int unused;
+};
+
+Str name(LcTestTool *self)
+{
+    (void)self;
+    return SS("test");
+}
+
+Str summary(LcTestTool *self)
+{
+    (void)self;
+    return SS("跑当前仓库的验收命令（默认 make test）");
+}
+
+Str schema(LcTestTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"properties\":{"
+              "\"cmd\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcTestTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str cmd = { 0 };
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    cmd = doc.get_str("cmd", "make test");
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
+/* ---- git ---- */
+
+struct LcGitStatusTool {
+    int unused;
+};
+
+Str name(LcGitStatusTool *self)
+{
+    (void)self;
+    return SS("git_status");
+}
+
+Str summary(LcGitStatusTool *self)
+{
+    (void)self;
+    return SS("git status --short");
+}
+
+Str schema(LcGitStatusTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\"}");
+}
+
+int invoke(LcGitStatusTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    (void)self;
+    (void)args;
+    if (a == 0 || out == 0)
+        return -1;
+    lcex_capture(a, SS("git status --short"), out);
+    return 0;
+}
+
+struct LcGitDiffTool {
+    int unused;
+};
+
+Str name(LcGitDiffTool *self)
+{
+    (void)self;
+    return SS("git_diff");
+}
+
+Str summary(LcGitDiffTool *self)
+{
+    (void)self;
+    return SS("git diff（工作区未暂存的改动）");
+}
+
+Str schema(LcGitDiffTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\"}");
+}
+
+int invoke(LcGitDiffTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    (void)self;
+    (void)args;
+    if (a == 0 || out == 0)
+        return -1;
+    lcex_capture(a, SS("git diff"), out);
+    return 0;
+}
+
+struct LcGitCommitTool {
+    int unused;
+};
+
+Str name(LcGitCommitTool *self)
+{
+    (void)self;
+    return SS("git_commit");
+}
+
+Str summary(LcGitCommitTool *self)
+{
+    (void)self;
+    return SS("git add -A 后提交，message 必填");
+}
+
+Str schema(LcGitCommitTool *self)
+{
+    (void)self;
+    return SS("{\"type\":\"object\",\"required\":[\"message\"],"
+              "\"properties\":{\"message\":{\"type\":\"string\"}}}");
+}
+
+int invoke(LcGitCommitTool *self, Arena *a, Str *args, LcToolResult *out)
+{
+    Json doc = { 0 };
+    Str msg = { 0 };
+    Str q = { 0 };
+    Str cmd = { 0 };
+    char *cmdline = 0;
+
+    (void)self;
+    if (a == 0 || args == 0 || out == 0)
+        return -1;
+    doc = a->json_parse(*args) catch e {
+        (void)e;
+        lct_fail(out, SS("参数不是合法 JSON"));
+        return -1;
+    };
+    msg = doc.get_str("message", "");
+    if (msg.s.len == 0) {
+        lct_fail(out, SS("提交信息为空"));
+        return -1;
+    }
+    q = lcex_shquote(a, msg);
+    if (q.s.len == 0) {
+        lct_fail(out, SS("Arena 放不下提交信息"));
+        return -1;
+    }
+    cmdline = lct_arena_cstr(a,
+                            str(f"git add -A && git commit -m {q.s}"));
+    if (cmdline == 0) {
+        lct_fail(out, SS("Arena 放不下命令"));
+        return -1;
+    }
+    cmd = str(cmdline);
+    lcex_capture(a, cmd, out);
+    return 0;
+}
+
+/* ---- 注册 ---- */
+
+int!error lcex_add_tools(LcRegistry *reg)
+{
+    LcRunTool run = { 0 };
+    LcBuildTool build = { 0 };
+    LcTestTool test = { 0 };
+    LcGitStatusTool status = { 0 };
+    LcGitDiffTool diff = { 0 };
+    LcGitCommitTool commit = { 0 };
+
+    try lcreg_add(reg, run);
+    try lcreg_add(reg, build);
+    try lcreg_add(reg, test);
+    try lcreg_add(reg, status);
+    try lcreg_add(reg, diff);
+    try lcreg_add(reg, commit);
+    return 0;
+}
+
+test "run 捕获输出与退出码" {
+    LcRegistry reg = { 0 };
+    u8 buf[32768] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    Str ok = SS("{\"cmd\":\"echo hello\"}");
+    Str bad = SS("{\"cmd\":\"exit 3\"}");
+
+    try lcex_add_tools(&reg);
+    if (lcreg_count(&reg) != 6)
+        return err(1, "exec 工具数量不对");
+    if (lcreg_invoke(&reg, SS("run"), &a, &ok, &r) != 0 || !r.ok)
+        return err(2, "echo 应该成功");
+    if (!r.body.contains(SS("hello")))
+        return err(3, "没有捕获到 stdout");
+    a.reset();
+    if (lcreg_invoke(&reg, SS("run"), &a, &bad, &r) != 0 || r.ok)
+        return err(4, "exit 3 应该失败");
+    if (!r.evidence.contains(SS("rc=3")))
+        return err(5, "evidence 没记退出码");
+}
+
+test "git_status 能跑" {
+    LcRegistry reg = { 0 };
+    u8 buf[32768] = { 0 };
+    Arena a = arena_make(buf, sizeof buf);
+    LcToolResult r = { 0 };
+    Str args = SS("{}");
+
+    try lcex_add_tools(&reg);
+    if (lcreg_invoke(&reg, SS("git_status"), &a, &args, &r) != 0 || !r.ok)
+        return err(1, "git status 应该能跑");
+}

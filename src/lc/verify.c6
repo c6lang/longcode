@@ -1,0 +1,107 @@
+/* lc/verify —— 证据闸门。
+ *
+ * 规则只有一条：**最后一次改动之后**必须有一条 rc=0 的验收证据，否则
+ * 不许报完成、不许提交。
+ *
+ * 实现是一个改动序号 changes：
+ *   - 任何写盘动作调 lcv_change()，序号 +1；
+ *   - 跑验收命令调 lcv_note(cmd, rc)，rc=0 时把 ok_seq 记成当前序号；
+ *   - lcv_ready() 只认 ok_seq == changes，rc!=0 或序号落后都算没证据。
+ *
+ * 这个模块不跑命令、不认识 git；它只是状态与判定，方便单测。
+ */
+module lc.verify;
+
+#include "lc/str.h"
+
+import std.core.types;
+import std.text.str;
+
+enum Error {
+    LCVER_NOT_READY = 1,
+};
+
+struct LcVerify {
+    int changes;      /* 改动序号，只增 */
+    int ok_seq;       /* 最近一次 rc=0 证据对应的序号；-1 = 没有 */
+    int last_rc;      /* 最近一次验收的退出码 */
+    Str last_cmd;     /* 最近一次验收命令 */
+    Str last_commit;  /* 最近一次提交 hash */
+};
+
+void lcv_init(LcVerify *v)
+{
+    v->changes = 0;
+    v->ok_seq = -1;
+    v->last_rc = -1;
+    v->last_cmd = SS("");
+    v->last_commit = SS("");
+}
+
+void lcv_change(LcVerify *v)
+{
+    v->changes++;
+}
+
+void lcv_note(LcVerify *v, Str cmd, int rc)
+{
+    v->last_cmd = cmd;
+    v->last_rc = rc;
+    if (rc == 0)
+        v->ok_seq = v->changes;
+    else
+        v->ok_seq = -1;
+}
+
+int lcv_ready(LcVerify *v)
+{
+    if (v->changes == 0)
+        return 1;
+    return v->ok_seq == v->changes;
+}
+
+/* 给 TUI / done 工具用的一句话状态。 */
+Str lcv_hint(LcVerify *v)
+{
+    if (lcv_ready(v))
+        return SS("证据齐全，可以提交");
+    return SS("最后一次改动之后还没有 rc=0 的验收证据");
+}
+
+test "改动会让证据失效" {
+    LcVerify v = { 0 };
+
+    lcv_init(&v);
+    if (!lcv_ready(&v))
+        return err(1, "刚初始化应该算 ready");
+    lcv_change(&v);
+    if (lcv_ready(&v))
+        return err(2, "有改动却没有证据也算 ready");
+    lcv_note(&v, SS("make test"), 0);
+    if (!lcv_ready(&v))
+        return err(3, "证据齐全却不 ready");
+    lcv_change(&v);
+    if (lcv_ready(&v))
+        return err(4, "证据之后又有改动却仍 ready");
+    lcv_note(&v, SS("make test"), 1);
+    if (lcv_ready(&v))
+        return err(5, "失败证据也算 ready");
+    lcv_note(&v, SS("make test"), 0);
+    if (!lcv_ready(&v))
+        return err(6, "重跑通过后仍不 ready");
+}
+
+test "失败证据清空 ok_seq" {
+    LcVerify v = { 0 };
+
+    lcv_init(&v);
+    lcv_change(&v);
+    lcv_note(&v, SS("make build"), 0);
+    if (v.ok_seq != 1)
+        return err(1, "ok_seq 没记成 1");
+    lcv_note(&v, SS("make build"), 2);
+    if (v.ok_seq != -1)
+        return err(2, "失败后 ok_seq 应该清成 -1");
+    if (!lcv_hint(&v).contains(SS("没有")))
+        return err(3, "提示语没有说明缺证据");
+}

@@ -17,6 +17,7 @@ import lc.cfg;
 import lc.tool;
 import lc.tools.fs;
 import lc.tools.search;
+import lc.tools.exec;
 
 /* 工具注册表在这里汇总；以后新增 lc.tools.* 只改这一处。 */
 static int!error lcapp_register_tools(LcRegistry *reg)
@@ -24,6 +25,7 @@ static int!error lcapp_register_tools(LcRegistry *reg)
     try lcreg_add_builtin(reg);
     try lcfs_add_tools(reg);
     try lcsearch_add_tools(reg);
+    try lcex_add_tools(reg);
     return 0;
 }
 

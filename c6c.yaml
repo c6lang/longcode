@@ -8,8 +8,10 @@ sources:
   - src/lc/cfg.c6
   - src/lc/cli.c6
   - src/lc/tool.c6
+  - src/lc/verify.c6
   - src/lc/tools/fs.c6
   - src/lc/tools/search.c6
+  - src/lc/tools/exec.c6
 include:
   - src
   # c6 标准库按模块路径 std/... 查找；构建机需要 c6 源码树。
