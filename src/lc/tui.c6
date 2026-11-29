@@ -400,98 +400,104 @@ static void lctui_scroll(LcTui *t, int delta)
         t->view.scroll = 0;
 }
 
-static void lctui_key(LcTui *t, LcKey *k)
+static int lctui_nav_key(LcTui *t, LcKey *k)
 {
-    int empty = t->edit.len == 0;
-    int asked = t->asked;
-
     if (k->kind == LCK_CTRL_C || k->kind == LCK_CTRL_D) {
         t->quit = 1;
-        return;
+        return 1;
     }
     if (k->kind == LCK_CTRL_L) {
         t->view.f.force = 1;
-        return;
+        return 1;
     }
     if (k->kind == LCK_ESC) {
         if (t->view.panel == 3)
             t->view.panel = 0;
         else
             lced_clear(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_TAB) {
         t->view.panel = (t->view.panel + 1) % 3;
-        return;
+        return 1;
     }
     if (k->kind == LCK_STAB) {
         t->view.panel = (t->view.panel + 2) % 3;
-        return;
+        return 1;
     }
     if (k->kind == LCK_UP) {
         lctui_scroll(t, 1);
-        return;
+        return 1;
     }
     if (k->kind == LCK_DOWN) {
         lctui_scroll(t, -1);
-        return;
+        return 1;
     }
     if (k->kind == LCK_PGUP) {
         lctui_scroll(t, lcview_body_rows(&t->view));
-        return;
+        return 1;
     }
     if (k->kind == LCK_PGDN) {
         lctui_scroll(t, -lcview_body_rows(&t->view));
-        return;
+        return 1;
     }
     if (k->kind == LCK_MOUSE_UP) {
         lctui_scroll(t, 3);
-        return;
+        return 1;
     }
     if (k->kind == LCK_MOUSE_DOWN) {
         lctui_scroll(t, -3);
-        return;
+        return 1;
     }
     if (k->kind == LCK_LEFT) {
         lced_left(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_RIGHT) {
         lced_right(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_HOME) {
         lced_home(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_END) {
         lced_end(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_BACKSPACE) {
         (void)lced_backspace(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_DELETE) {
         (void)lced_delete(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_CTRL_U) {
         (void)lced_clear_line(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_CTRL_K) {
         (void)lced_kill_end(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_CTRL_W) {
         (void)lced_word_erase(&t->edit);
-        return;
+        return 1;
     }
     if (k->kind == LCK_CTRL_P) {
         (void)lced_hist_prev(&t->edit);
-        return;
+        return 1;
     }
+    return 0;
+}
+
+/* Enter 与单键快捷键；输入态下普通字符落到编辑行。 */
+static int lctui_type_key(LcTui *t, LcKey *k)
+{
+    int empty = t->edit.len == 0;
+    int asked = t->asked;
+
     if (k->kind == LCK_ENTER || k->kind == LCK_NEWLINE) {
         if (!empty && (asked || t->running))
             lctui_answer(t);
@@ -499,18 +505,18 @@ static void lctui_key(LcTui *t, LcKey *k)
             lctui_start(t, lctui_input(t));
         else if (!asked && !t->running)
             lctui_start(t, SS(""));
-        return;
+        return 1;
     }
     if (k->kind != LCK_CHAR)
-        return;
+        return 0;
     if (asked) {
         (void)lced_insert(&t->edit, k->cp);
-        return;
+        return 1;
     }
     if (empty) {
         if (k->cp == 'q') {
             t->quit = 1;
-            return;
+            return 1;
         }
         if (k->cp == 'y') {
             t->confirmed = 1;
@@ -519,26 +525,34 @@ static void lctui_key(LcTui *t, LcKey *k)
             if (t->running && t->ctl_w >= 0)
                 (void)write(t->ctl_w, "y", 1);
             lctui_tip(t, SS("已确认计划"));
-            return;
+            return 1;
         }
         if (k->cp == 'r') {
             lctui_start(t, SS(""));
-            return;
+            return 1;
         }
         if (k->cp == '?') {
             t->view.panel = t->view.panel == 3 ? 0 : 3;
-            return;
+            return 1;
         }
         if (k->cp == 'p') {
             t->view.panel = 1;
-            return;
+            return 1;
         }
         if (k->cp == 'w') {
             t->view.panel = 2;
-            return;
+            return 1;
         }
     }
     (void)lced_insert(&t->edit, k->cp);
+    return 1;
+}
+
+static void lctui_key(LcTui *t, LcKey *k)
+{
+    if (lctui_nav_key(t, k))
+        return;
+    (void)lctui_type_key(t, k);
 }
 
 /* ==== 异步任务 ==== */

@@ -54,7 +54,7 @@
 |---|---|---|
 | 文件长度 | ≤ 2000 行 | `wc -l <file>` |
 | 函数长度 | ≤ 100 行 | 从签名行到配对 `}` |
-| 行宽 | ≤ 80 字符（Unicode 码点） | `make lint-size`（待补） |
+| 行宽 | ≤ 80 字符（Unicode 码点） | `make lint-size` |
 
 - 4 空格缩进，不用制表符；
 - 一文件一模块，模块名就是路径：`module lc.tools.fs;` 在
@@ -65,11 +65,12 @@
 
 ## 2. 提交门禁
 
-提交前三条全绿，缺一条不提交：
+提交前四条全绿，缺一条不提交：
 
 ```sh
 make build      # c6c 构建
-make test       # c6c test 跑全部 test 块
+make test       # 先过 make lint-size，再 c6c test 跑全部 test 块
+make test-e2e   # 伪终端垂直切片
 make link-audit # 单文件静态 ELF 判据
 ```
 

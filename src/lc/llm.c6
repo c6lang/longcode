@@ -240,8 +240,91 @@ static void lcllm_user_prompt(LcState *st, char *out, int cap)
         (void)snprintf(out + n, (size_t)(cap - n), "请给出下一步工具调用。");
 }
 
-/* 一次 HTTP(S) POST；http:// 可以走代理，https 走 CONNECT 或直连。 */
-static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
+/* 一次请求的全部缓冲：拆开大函数，但保留单次请求的生命周期。 */
+struct LcHttpCtx {
+    char host[256];
+    char phost[256];
+    char hosthdr[300];
+    char path[1024];
+    char target[1280];
+    char user[2048];
+    char esys[2048];
+    char euser[2048];
+    char body[6144];
+    char auth[1024];
+    char req[8192];
+    char raw[65536];
+    char rbody[32768];
+    char content_buf[16384];
+    Url bu;
+    Url pu;
+    Response res;
+    Str content;
+    Str rs;
+    int port;
+    int pport;
+    int blen;
+    int reqlen;
+    int via_proxy;
+    int is_tls;
+    int n;
+    int r;
+    int pr;
+};
+
+/* 解析 base_url 与代理，拼出请求目标（代理下 http 用绝对 URI）。 */
+static int!error lcllm_http_target(LcLlm *l, LcHttpCtx *c)
+{
+    if (l->base_url.s.len == 0)
+        return err(LLLM_EARGS, "供应商没有 base_url");
+    c->bu = url_parse(l->base_url.s);
+    if (!c->bu.ok || !c->bu.is_abs || !c->bu.has_host())
+        return err(LLLM_EARGS, "base_url 不是合法绝对 URL");
+    c->is_tls = c->bu.scheme.eq(SS("https"));
+    if (!c->is_tls && !c->bu.scheme.eq(SS("http")))
+        return err(LLLM_EARGS, "base_url 只支持 http(s)://");
+    try lcllm_cstr(c->bu.host, c->host, (int)sizeof c->host);
+    c->port = c->bu.effective_port();
+    if (c->port <= 0)
+        c->port = c->is_tls ? 443 : 80;
+    if (c->bu.port_str.s.len > 0)
+        snprintf(c->hosthdr, sizeof c->hosthdr, "%s:%d", c->host, c->port);
+    else
+        snprintf(c->hosthdr, sizeof c->hosthdr, "%s", c->host);
+
+    snprintf(c->path, sizeof c->path,
+             "%.*s", c->bu.path.s.len > 0 ? c->bu.path.s.len : 1,
+             c->bu.path.s.len > 0 ? c->bu.path.s.data : "/");
+    if (c->bu.query.s.len > 0)
+        snprintf(c->path + strlen(c->path), sizeof c->path - strlen(c->path),
+                 "?%.*s", c->bu.query.s.len, c->bu.query.s.data);
+    if (strstr(c->path, "/chat/completions") == 0) {
+        int used = (int)strlen(c->path);
+
+        snprintf(c->path + used, sizeof c->path - used, "%schat/completions",
+                 used > 0 && c->path[used - 1] == '/' ? "" : "/");
+    }
+
+    if (l->proxy.s.len > 0) {
+        c->pu = url_parse(l->proxy.s);
+        if (!c->pu.ok || !c->pu.has_host() || c->pu.scheme.eq(SS("https")))
+            return err(LLLM_EARGS, "proxy 必须是 http://host:port");
+        try lcllm_cstr(c->pu.host, c->phost, (int)sizeof c->phost);
+        c->pport = c->pu.port_str.s.len > 0 ? c->pu.port : 8080;
+        c->via_proxy = 1;
+        if (c->is_tls)
+            snprintf(c->target, sizeof c->target, "%s", c->path);
+        else
+            snprintf(c->target, sizeof c->target, "http://%s%.*s",
+                     c->hosthdr, (int)strlen(c->path), c->path);
+    } else {
+        snprintf(c->target, sizeof c->target, "%s", c->path);
+    }
+    return 0;
+}
+
+/* 拼请求体：状态摘要 + 最近观察 + 通用函数声明，再转义进 HTTP 头。 */
+static int!error lcllm_http_request(LcLlm *l, LcState *st, LcHttpCtx *c)
 {
     Str sysprompt = l->role == LLLM_WORKER
         ? SS("你是 longcode 监工派出的子代理。只输出一个 JSON 对象，格式为 "
@@ -257,87 +340,11 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
              "确认前禁止写文件或执行。用户按 y 确认计划后，只调用一次 "
              "spawn_worker 派子代理执行；监工自己永远不改代码。"
              "不要解释，不要 Markdown。");
-    char host[256] = { 0 };
-    char phost[256] = { 0 };
-    char hosthdr[300] = { 0 };
-    char path[1024] = { 0 };
-    char target[1280] = { 0 };
-    char user[2048] = { 0 };
-    char esys[2048] = { 0 };
-    char euser[2048] = { 0 };
-    char body[6144] = { 0 };
-    char auth[1024] = { 0 };
-    char req[8192] = { 0 };
-    char raw[65536] = { 0 };
-    char rbody[32768] = { 0 };
-    char content_buf[16384] = { 0 };
-    Url bu = { 0 };
-    Url pu = { 0 };
-    Tcp sock = { 0 };
-    Response res = { 0 };
-    Str content = { { (char *)0, 0 } };
-    Str rs = { { (char *)0, 0 } };
-    int port = 0;
-    int pport = 0;
-    int n = 0;
-    int r = 0;
-    int blen = 0;
-    int reqlen = 0;
-    int via_proxy = 0;
-    int is_tls = 0;
-    int pr = 0;
 
-    if (l == 0 || a == 0 || out == 0)
-        return err(LLLM_EARGS, "模型调用输出为空");
-    if (l->base_url.s.len == 0)
-        return err(LLLM_EARGS, "供应商没有 base_url");
-    bu = url_parse(l->base_url.s);
-    if (!bu.ok || !bu.is_abs || !bu.has_host())
-        return err(LLLM_EARGS, "base_url 不是合法绝对 URL");
-    is_tls = bu.scheme.eq(SS("https"));
-    if (!is_tls && !bu.scheme.eq(SS("http")))
-        return err(LLLM_EARGS, "base_url 只支持 http(s)://");
-    try lcllm_cstr(bu.host, host, (int)sizeof host);
-    port = bu.effective_port();
-    if (port <= 0)
-        port = is_tls ? 443 : 80;
-    if (bu.port_str.s.len > 0)
-        snprintf(hosthdr, sizeof hosthdr, "%s:%d", host, port);
-    else
-        snprintf(hosthdr, sizeof hosthdr, "%s", host);
-
-    snprintf(path, sizeof path, "%.*s", bu.path.s.len > 0 ? bu.path.s.len : 1,
-             bu.path.s.len > 0 ? bu.path.s.data : "/");
-    if (bu.query.s.len > 0)
-        snprintf(path + strlen(path), sizeof path - strlen(path),
-                 "?%.*s", bu.query.s.len, bu.query.s.data);
-    if (strstr(path, "/chat/completions") == 0) {
-        int used = (int)strlen(path);
-
-        snprintf(path + used, sizeof path - used, "%schat/completions",
-                 used > 0 && path[used - 1] == '/' ? "" : "/");
-    }
-
-    if (l->proxy.s.len > 0) {
-        pu = url_parse(l->proxy.s);
-        if (!pu.ok || !pu.has_host() || pu.scheme.eq(SS("https")))
-            return err(LLLM_EARGS, "proxy 必须是 http://host:port");
-        try lcllm_cstr(pu.host, phost, (int)sizeof phost);
-        pport = pu.port_str.s.len > 0 ? pu.port : 8080;
-        via_proxy = 1;
-        if (is_tls)
-            snprintf(target, sizeof target, "%s", path);
-        else
-            snprintf(target, sizeof target, "http://%s%.*s",
-                     hosthdr, (int)strlen(path), path);
-    } else {
-        snprintf(target, sizeof target, "%s", path);
-    }
-
-    lcllm_user_prompt(st, user, (int)sizeof user);
-    lcllm_esc(sysprompt, esys, (int)sizeof esys);
-    lcllm_esc(str(user), euser, (int)sizeof euser);
-    snprintf(body, sizeof body,
+    lcllm_user_prompt(st, c->user, (int)sizeof c->user);
+    lcllm_esc(sysprompt, c->esys, (int)sizeof c->esys);
+    lcllm_esc(str(c->user), c->euser, (int)sizeof c->euser);
+    snprintf(c->body, sizeof c->body,
              "{\"model\":\"%.*s\",\"temperature\":0,\"stream\":true,"
              "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
              "{\"role\":\"user\",\"content\":\"%s\"}],"
@@ -349,76 +356,96 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
              "\"tool\":{\"type\":\"string\"},"
              "\"args\":{\"type\":\"object\"}},"
              "\"required\":[\"tool\",\"args\"]}}}]}",
-             l->model.s.len, l->model.s.data, esys, euser);
-    blen = (int)strlen(body);
+             l->model.s.len, l->model.s.data, c->esys, c->euser);
+    c->blen = (int)strlen(c->body);
     if (l->api_key.s.len > 0)
-        snprintf(auth, sizeof auth, "Authorization: Bearer %.*s\r\n",
+        snprintf(c->auth, sizeof c->auth, "Authorization: Bearer %.*s\r\n",
                  l->api_key.s.len, l->api_key.s.data);
-    reqlen = snprintf(req, sizeof req,
-                      "POST %s HTTP/1.1\r\nHost: %s\r\n"
-                      "Content-Type: application/json\r\n"
-                      "Content-Length: %d\r\nConnection: close\r\n"
-                      "%s\r\n%s",
-                      target, hosthdr, blen, auth, body);
-    if (reqlen <= 0 || reqlen >= (int)sizeof req)
+    c->reqlen = snprintf(c->req, sizeof c->req,
+                         "POST %s HTTP/1.1\r\nHost: %s\r\n"
+                         "Content-Type: application/json\r\n"
+                         "Content-Length: %d\r\nConnection: close\r\n"
+                         "%s\r\n%s",
+                         c->target, c->hosthdr, c->blen, c->auth, c->body);
+    if (c->reqlen <= 0 || c->reqlen >= (int)sizeof c->req)
         return err(LLLM_EARGS, "请求太大");
+    return 0;
+}
 
-    if (is_tls) {
+/* 按 http/https、直连/代理发请求并收满响应体。 */
+static int!error lcllm_http_exchange(LcLlm *l, LcHttpCtx *c)
+{
+    if (c->is_tls) {
         TlsClient tc = { 0 };
 
-        if (via_proxy)
-            tls_connect_tunnel(&tc, phost, pport, host, port, host,
-                               1) catch e {
+        if (c->via_proxy)
+            tls_connect_tunnel(&tc, c->phost, c->pport, c->host, c->port,
+                               c->host, 1) catch e {
                 (void)e;
                 return err(LLLM_ENET, "HTTPS 代理连接失败");
             };
         else
-            tls_connect(&tc, host, port, host, 1) catch e {
+            tls_connect(&tc, c->host, c->port, c->host, 1) catch e {
                 (void)e;
                 return err(LLLM_ENET, "HTTPS 连接失败");
             };
-        tls_write(&tc, req, reqlen) catch e {
+        tls_write(&tc, c->req, c->reqlen) catch e {
             (void)e;
             tls_close(&tc);
             return err(LLLM_ENET, "HTTPS 请求写入失败");
         };
-        while (n < (int)sizeof raw - 1) {
-            r = tls_read(&tc, raw + n, (int)sizeof raw - 1 - n) catch e {
+        while (c->n < (int)sizeof c->raw - 1) {
+            c->r = tls_read(&tc, c->raw + c->n,
+                            (int)sizeof c->raw - 1 - c->n) catch e {
                 (void)e;
                 tls_close(&tc);
                 return err(LLLM_ENET, "HTTPS 响应读取失败");
             };
-            if (r <= 0)
+            if (c->r <= 0)
                 break;
-            n += r;
+            c->n += c->r;
         }
         tls_close(&tc);
     } else {
-        sock = tcp_connect(via_proxy ? phost : host, via_proxy ? pport : port,
-                           5000);
+        Tcp sock = tcp_connect(c->via_proxy ? c->phost : c->host,
+                               c->via_proxy ? c->pport : c->port, 5000);
+
         if (!sock.ok())
             return err(LLLM_ENET, "连不上供应商");
-        if (sock.write_all(req, reqlen) != reqlen) {
+        if (sock.write_all(c->req, c->reqlen) != c->reqlen) {
             sock.close_socket();
             return err(LLLM_ENET, "请求写入失败");
         }
-        while (n < (int)sizeof raw - 1
-               && (r = sock.read_bytes(raw + n, (int)sizeof raw - 1 - n)) > 0)
-            n += r;
+        while (c->n < (int)sizeof c->raw - 1
+               && (c->r = sock.read_bytes(c->raw + c->n,
+                       (int)sizeof c->raw - 1 - c->n)) > 0)
+            c->n += c->r;
         sock.close_socket();
     }
-    if (n <= 0)
+    if (c->n <= 0)
         return err(LLLM_ENET, "供应商没有响应");
+    return 0;
+}
 
-    rs = (Str){ { raw, n } };
-    pr = parse_response(rs, &res, rbody, (int)sizeof rbody);
-    if (pr != 1)
+/* 一次 HTTP(S) POST；http:// 可以走代理，https 走 CONNECT 或直连。 */
+static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
+{
+    LcHttpCtx c = { 0 };
+
+    if (l == 0 || a == 0 || out == 0)
+        return err(LLLM_EARGS, "模型调用输出为空");
+    try lcllm_http_target(l, &c);
+    try lcllm_http_request(l, st, &c);
+    try lcllm_http_exchange(l, &c);
+    c.rs = (Str){ { c.raw, c.n } };
+    c.pr = parse_response(c.rs, &c.res, c.rbody, (int)sizeof c.rbody);
+    if (c.pr != 1)
         return err(LLLM_EPROTO, "HTTP 响应解析失败");
-    if (res.status < 200 || res.status >= 300)
+    if (c.res.status < 200 || c.res.status >= 300)
         return err(LLLM_EHTTP, "供应商返回非 2xx");
-    content = try lcllm_reply_content(a, str(res.body), content_buf,
-                                     (int)sizeof content_buf);
-    return try lcllm_parse_reply(a, content, out);
+    c.content = try lcllm_reply_content(a, str(c.res.body), c.content_buf,
+                                       (int)sizeof c.content_buf);
+    return try lcllm_parse_reply(a, c.content, out);
 }
 
 int!error lcllm_next(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)

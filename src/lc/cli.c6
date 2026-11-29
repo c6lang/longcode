@@ -70,8 +70,8 @@ int!error lcli_parse(LcConfig *c, int argc, char **argv, int *mode,
 
 int lcli_usage(void)
 {
-    fprintf(stderr, "%s\n",
-            f"用法: longcode [--headless|--demo] [--provider NAME] [--yes] \"需求\"");
+    fprintf(stderr, "%s [--provider NAME] [--yes] \"需求\"\n",
+            f"用法: longcode [--headless|--demo]");
     fprintf(stderr, "%s\n", f"  --headless  非交互跑一次任务（CI/测试）");
     fprintf(stderr, "%s\n", f"  --demo      打印配置与工具，不联网");
     fprintf(stderr, "%s\n", f"  --provider  选 longcode.yaml 里的供应商");

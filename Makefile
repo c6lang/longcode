@@ -16,7 +16,7 @@ C6C     ?= $(C6_ROOT)/c6c/build/c6c
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 
-.PHONY: all build test test-e2e check run link-audit install clean
+.PHONY: all build test test-e2e lint-size check run link-audit install clean
 
 all: build
 
@@ -26,7 +26,7 @@ build:
 # c6c 的项目级 test 只收 512 个 test 块（TEST_NAMES[512]），导入的 std
 # 测试一多，排在后面的工具测试就被静默丢掉。所以项目级跑一遍之后，再对
 # 每个工具模块单独 -test 一遍；单独编译时远不到上限。
-test:
+test: lint-size
 	$(C6C) test
 	@for f in src/lc/verify.c6 src/lc/state.c6 src/lc/monitor.c6 \
 	         src/lc/llm_reply.c6 src/lc/session.c6 src/lc/term.c6 \
@@ -37,6 +37,10 @@ test:
 		echo "== test $$f"; \
 		$(C6C) -I $(C6_ROOT) -I src -test $$f || exit 1; \
 	done
+
+# 代码硬指标：文件/函数长度、行宽、制表符。
+lint-size:
+	@python3 scripts/lint_size.py
 
 # TUI 端到端：伪终端里跑真二进制。agent / llm 的 test 块会被 512 上限
 # 截掉（导入的 std 测试太多）；llm_reply 单独跑，协作层用这条覆盖。
