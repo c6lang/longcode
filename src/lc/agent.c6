@@ -223,6 +223,15 @@ static int!error lcag_ask(LcAgent *ag, Str q)
 }
 
 /* 回合边界的补充消息：只取已经完整到达的一行，不阻塞模型调用。 */
+/* 验收命令无论成败都要记：失败必须清掉上一次成功证据。 */
+static void lcag_note_check(LcAgent *ag, Str name, LcToolResult *r)
+{
+    int rc = r->exit_code >= 0 ? r->exit_code : (r->ok ? 0 : 1);
+    Str cmd = r->cmd.s.len > 0 ? r->cmd : name;
+
+    lcv_note(ag->v, cmd, rc);
+}
+
 static int!error lcag_poll_user(LcAgent *ag)
 {
     int got = 0;
@@ -319,8 +328,8 @@ int!error lcagent_run(LcAgent *ag)
         }
         if (r.ok && lcag_is_write(call.name))
             lcv_change(ag->v);
-        if (r.ok && lcag_is_check(call.name))
-            lcv_note(ag->v, call.name, 0);
+        if (lcag_is_check(call.name))
+            lcag_note_check(ag, call.name, &r);
         if (call.name.eq(SS("monitor_msg")))
             lcag_log(ag, SS("monitor"), r.summary);
         else
@@ -477,6 +486,69 @@ asked:
     if (chdir(cwd) != 0)
         return err(8, "回不到原目录");
     (void)lines;
+}
+
+test "失败的验收命令清掉证据并挡住 done" {
+    LcRegistry reg = { 0 };
+    LcState st = { 0 };
+    LcVerify v = { 0 };
+    LcMonitor mon = { 0 };
+    LcLlm llm = { 0 };
+    LcSession sess = { 0 };
+    LcAgent ag = { 0 };
+    LcConfig c = lcfg_literal();
+    static u8 buf[262144];
+    Arena a = arena_make(buf, sizeof buf);
+    char cwd[512] = { 0 };
+    char dir[128] = { 0 };
+    char path[200] = { 0 };
+
+    if (getcwd(cwd, sizeof cwd) == 0)
+        return err(1, "取当前目录失败");
+    snprintf(dir, sizeof dir, "/tmp/lcagent-fail-%d", (int)getpid());
+    (void)mkdir(dir, 0755);
+    if (chdir(dir) != 0)
+        return err(2, "进临时工作区失败");
+    lcst_init(&st);
+    lcv_init(&v);
+    lcmon_init(&mon);
+    lcllm_init(&llm, &c);
+    llm.fail_check = 1;
+    lcllm_begin_worker(&llm);
+    try lcsess_open(&sess, SS("."));
+    try lcreg_add_builtin(&reg);
+    try lcfs_add_tools(&reg);
+    try lcex_add_tools(&reg);
+    try lcplan_add_tools(&reg, &st, &v);
+
+    ag.reg = &reg;
+    ag.st = &st;
+    ag.v = &v;
+    ag.mon = &mon;
+    ag.llm = &llm;
+    ag.sess = &sess;
+    ag.a = &a;
+    ag.max_steps = 6;
+    ag.confirmed = 1;
+    try lcagent_run(&ag);
+
+    if (lcv_ready(&v))
+        return err(3, "验收失败后不应该报证据齐全");
+    if (v.last_rc != 1 || v.ok_seq != -1)
+        return err(4, "失败退出码没有清掉证据");
+    if (!v.last_cmd.eq(SS("false")))
+        return err(5, "证据里不是实际执行的命令");
+
+    lcsess_close(&sess);
+    snprintf(path, sizeof path, "%s/agent-proof.txt", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode/session.jsonl", dir);
+    (void)remove(path);
+    snprintf(path, sizeof path, "%s/.longcode", dir);
+    (void)rmdir(path);
+    (void)rmdir(dir);
+    if (chdir(cwd) != 0)
+        return err(6, "回不到原目录");
 }
 
 test "控制管道：y 解锁确认闸门，q 取消本轮" {

@@ -32,6 +32,8 @@ enum Error {
 /* 一次工具调用的结果。字段都是 Arena 视图，调用方负责生命周期。 */
 struct LcToolResult {
     int ok;           /* 1 = 成功 */
+    int exit_code;    /* 命令退出码；-1 = 这个工具没有退出码 */
+    Str cmd;          /* 实际执行的命令；空 = 用工具名记证据 */
     Str summary;      /* 一行摘要，给人看 */
     Str body;         /* 详细输出（文件内容/命令输出） */
     Str evidence;     /* 可回填给验证闸门的证据串 */

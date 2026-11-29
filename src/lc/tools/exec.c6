@@ -2,7 +2,7 @@
  *
  * 执行统一走 popen("/bin/sh -c")，把 stderr 并进 stdout：
  *   - 输出写进调用方 Arena，超过上限就截断并在 evidence 里如实记录；
- *   - 工具返回 0 表示「命令跑完了」，命令本身的成败看 LcToolResult.ok；
+ *   - 工具返回 0 表示「命令跑完了」，真实退出码在 LcToolResult.exit_code；
  *   - 超时/取消是 lc.agent 的事，这一层不做假的超时。
  *
  * git_commit 只在调用方已经过验证闸门后被调用；它自己不认识 lc.verify，
@@ -75,6 +75,8 @@ static Str lcex_capture(Arena *a, Str cmd, LcToolResult *out)
      * WIFEXITED/WEXITSTATUS，那会把 3 当成 wait 状态算成 0。 */
     rc = pclose(f);
     out->ok = rc == 0;
+    out->exit_code = rc;
+    out->cmd = cmd;
     out->summary = lct_arena_str(a, str(f"rc={rc}：{cmd.s}"));
     out->body = str(buf);
     out->evidence = lct_arena_str(a, str(f"cmd={cmd.s} rc={rc}"));
