@@ -273,16 +273,17 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     }
 
     if (l->proxy.s.len > 0) {
-        if (is_tls)
-            return err(LLLM_ETLS, "HTTPS 经代理 CONNECT 尚未接通");
         pu = url_parse(l->proxy.s);
         if (!pu.ok || !pu.has_host() || pu.scheme.eq(SS("https")))
             return err(LLLM_EARGS, "proxy 必须是 http://host:port");
         try lcllm_cstr(pu.host, phost, (int)sizeof phost);
         pport = pu.port_str.s.len > 0 ? pu.port : 8080;
         via_proxy = 1;
-        snprintf(target, sizeof target, "http://%s%.*s",
-                 hosthdr, (int)strlen(path), path);
+        if (is_tls)
+            snprintf(target, sizeof target, "%s", path);
+        else
+            snprintf(target, sizeof target, "http://%s%.*s",
+                     hosthdr, (int)strlen(path), path);
     } else {
         snprintf(target, sizeof target, "%s", path);
     }
@@ -328,10 +329,17 @@ static int!error lcllm_http(LcLlm *l, LcState *st, Arena *a, LcToolCall *out)
     if (is_tls) {
         TlsClient tc = { 0 };
 
-        tls_connect(&tc, host, port, host, 1) catch e {
-            (void)e;
-            return err(LLLM_ENET, "HTTPS 连接失败");
-        };
+        if (via_proxy)
+            tls_connect_tunnel(&tc, phost, pport, host, port, host,
+                               1) catch e {
+                (void)e;
+                return err(LLLM_ENET, "HTTPS 代理连接失败");
+            };
+        else
+            tls_connect(&tc, host, port, host, 1) catch e {
+                (void)e;
+                return err(LLLM_ENET, "HTTPS 连接失败");
+            };
         tls_write(&tc, req, reqlen) catch e {
             (void)e;
             tls_close(&tc);

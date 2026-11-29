@@ -11,8 +11,8 @@
 
 0.1.0：CLI、配置、30 个工具、mock 与 OpenAI 兼容 HTTP(S) 模型客户端、
 自主回合循环、确认闸门、JSONL 会话日志、C6 async TUI v0 已经落地；
-headless 垂直切片、HTTP/代理、TLS 1.3 直连均端到端跑通。HTTPS 经代理
-CONNECT 隧道待做。
+headless 垂直切片、HTTP/代理、TLS 1.3 直连与 HTTPS 经代理 CONNECT 均
+端到端跑通。
 
 ## 构建
 
@@ -54,9 +54,8 @@ make C6_ROOT=/path/to/c6 build
 模型客户端当前支持 `http://` 与 `https://` 的 OpenAI 兼容
 `/chat/completions`：HTTP 直连时用 origin-form，配 `proxy` 时向代理发
 绝对 URI（HTTP 代理转发）；HTTPS 走 `std.net.tlsclient`（TLS 1.3，
-AES-128-GCM / ChaCha20-Poly1305，证书链结构校验）。HTTPS 经代理的
-`CONNECT` 隧道尚未接通，会明确报错，不会静默降级；`model: mock` 走离线
-脚本，用于测试。
+AES-128-GCM / ChaCha20-Poly1305，证书链结构校验），配 `proxy` 时先发
+`CONNECT` 建隧道再握手。`model: mock` 走离线脚本，用于测试。
 
 选择优先级：`--provider NAME` > `LONGCODE_PROVIDER` > 文件里的
 `provider:` > 列表第一个。配置路径可用 `LONGCODE_CONFIG` 指定。
